@@ -1,11 +1,11 @@
-// Android.bp — canonical AOSP/Soong build for the reconstructed OPlus
-// performance HAL. The aidl_interface mirrors the shipped VINTF manifest
-// (vendor.oplus.hardware.performance V1, IPerformance/default) and the
-// compatibility_matrix entry (versions 1-3, optional).
+// Android.bp — canonical AOSP/Soong build for the reconstructed ColorOS 17 V5
+// OPlus Performance HAL (vendor.oplus.hardware.performance V5,
+// hash ae5dbae1f1d35dcb2c795c46ea9d9950f813e739, IPerformance/default).
 //
-// NOTE: the transaction codes the original binary uses (1..169) are produced
+// NOTE: the transaction codes the donor binary uses (1..175) are produced
 // automatically because AIDL assigns them by declaration order, and the
-// reconstructed aidl/ declares the methods in that exact order (verified).
+// reconstructed aidl/ declares the methods in that exact order (verified
+// against .Ace-6/odm/lib64/vendor.oplus.hardware.performance-V5-ndk.so).
 
 aidl_interface {
     name: "vendor.oplus.hardware.performance",
@@ -15,13 +15,7 @@ aidl_interface {
         "aidl/vendor/oplus/hardware/performance/*.aidl",
     ],
     stability: "vintf",
-    // V1 only (the imported HAL is V1). Bump to add V2 methods
-    // (getWakeThreadsAffinityOrdered, setWakeSeedThread) once the service
-    // implements them.
-    versions: ["1"],
-    // hash pinned to the shipped interface so future edits that would break
-    // wire compatibility fail at build time:
-    //   aidl --hash <sha256 of frozen API>
+    versions: ["1", "2", "3", "4", "5"],
 }
 
 cc_binary {
@@ -33,11 +27,8 @@ cc_binary {
         "src/PerfHal.cpp",
     ],
     shared_libs: [
-        "vendor.oplus.hardware.performance-V1-ndk",
-        "libbase",
-        "libcutils",
+        "vendor.oplus.hardware.performance-V5-ndk",
         "liblog",
-        "libutils",
         "libbinder_ndk",
     ],
     init_rc: ["vendor-oplus-hardware-performance-V1-service.rc"],

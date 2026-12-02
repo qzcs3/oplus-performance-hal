@@ -21,9 +21,9 @@ set -euo pipefail
 
 HERE="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
 CRATE="$HERE"
-ROM_TREE="${ROM_TREE:-$HERE/../vendor-tree}"
-AIDL_BIN="${AIDL_BIN:-/opt/android-sdk/build-tools/34.0.0/aidl}"
-SHIPPED_LIB="$ROM_TREE/vendor/lib64/vendor.oplus.hardware.performance-V1-ndk_platform.so"
+ROM_TREE="${ROM_TREE:-$HERE/../../../.Ace-6}"
+AIDL_BIN="${AIDL_BIN:-$(command -v aidl || echo /home/spize/dev/Android/Sdk/build-tools/35.0.0/aidl)}"
+SHIPPED_LIB="${SHIPPED_LIB:-$ROM_TREE/odm/lib64/vendor.oplus.hardware.performance-V5-ndk.so}"
 AIDLROOT="$CRATE/aidl"
 PKG="$AIDLROOT/vendor/oplus/hardware/performance"
 
@@ -71,9 +71,11 @@ PY
 # --- 2. reconstructed aidl: generated TRANSACTION_* constants -----------------
 GEN="$WORK/gen"; mkdir -p "$GEN/ndk" "$GEN/hdr"
 "$AIDL_BIN" -I "$AIDLROOT" --structured --stability=vintf --lang=ndk \
+    --version 5 --hash=ae5dbae1f1d35dcb2c795c46ea9d9950f813e739 \
     -o "$GEN/ndk" -h "$GEN/hdr" \
-    "$PKG/IPerformance.aidl" "$PKG/ProcReqHal.aidl" "$PKG/ProcMemStat.aidl" \
-    "$PKG/ProcMemStatRet.aidl" "$PKG/OsvelteVersionRet.aidl" >/dev/null
+    "$PKG/IPerformance.aidl" "$PKG/ProcReqHal.aidl" "$PKG/ProcReqItemHal.aidl" \
+    "$PKG/ProcMemStat.aidl" "$PKG/ProcMemStatRet.aidl" "$PKG/OsvelteVersionRet.aidl" \
+    "$PKG/ThreadInfo.aidl" "$PKG/TaskWakeInfo.aidl" "$PKG/MmWatermarkScale.aidl" >/dev/null
 python3 - "$GEN/hdr/aidl/vendor/oplus/hardware/performance/IPerformance.h" "$WORK/recon.txt" <<'PY'
 import re, sys
 hdr, out = sys.argv[1], sys.argv[2]

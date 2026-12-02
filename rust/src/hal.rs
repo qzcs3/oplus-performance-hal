@@ -31,15 +31,16 @@ pub const LOG_TAG: &str = "OplusPerfHAL";
 
 pub const DESCRIPTOR: &str = "vendor.oplus.hardware.performance.IPerformance";
 
-// The five methods appended in v2/v3/v4. Codes 1..169 are the frozen base;
-// these are only legal when the filesystem-resolved profile is v4.
+// The six methods appended in v2/v3/v4/v5. Codes 1..169 are the frozen base;
+// 170..174 are legal on V4/V5, and 175 (writeHoraeQmi) is legal on V5.
 pub const TXN_SET_WAKE_SEED_THREAD: TransactionCode = 170;
 pub const TXN_GET_WAKE_THREADS_AFFINITY_ORDERED: TransactionCode = 171;
 pub const TXN_SET_EXT_SCHED_PROP: TransactionCode = 172;
 pub const TXN_READ_MM_PARAMETERS: TransactionCode = 173;
 pub const TXN_WRITE_MM_PARAMETERS: TransactionCode = 174;
-pub const INTERFACE_HASH: &str = "a1051705ca91eedbba19076e9adacaae43014172";
-pub const INTERFACE_VERSION: i32 = 1;
+pub const TXN_WRITE_HORAE_QMI: TransactionCode = 175;
+pub const INTERFACE_HASH: &str = "ae5dbae1f1d35dcb2c795c46ea9d9950f813e739";
+pub const INTERFACE_VERSION: i32 = 5;
 
 /// The in-parameters of one method, in declaration order. Only the shapes that
 /// actually occur in IPerformance appear here.
@@ -179,6 +180,8 @@ fn read_args(code: u32, in_parcel: *const AParcel) -> Result<Args, BinderStatus>
         173 => Args::Int(read_i32(in_parcel)?),
         // 174: writeMMParameters(MmWatermarkScale, String)
         174 => Args::IntStr(read_i32(in_parcel)?, read_string(in_parcel)?),
+        // 175 (V5): writeHoraeQmi(String) -> int
+        175 => Args::Str(read_string(in_parcel)?),
 
         // --- no in-parameters: the remaining 93 methods ----------------------
         _ => Args::None,
@@ -231,11 +234,16 @@ fn dispatch(
         return write_string(out_parcel, crate::perf_profile::current().hash());
     }
 
-    // v2-v4 appended transactions are not in the v1 node table. On v1 (and on
-    // any profile where the V4 backend cannot be proven) they must be reported
-    // as unknown transactions, never silently answered with success.
+    // v2-v5 appended transactions are not in the v1 node table.
+    // 170..=174 require V4 or V5; 175 (writeHoraeQmi) requires V5.
     if (TXN_SET_WAKE_SEED_THREAD..=TXN_WRITE_MM_PARAMETERS).contains(&code) {
         if !crate::perf_profile::current().appended_enabled() {
+            return Err(-31); // STATUS_UNKNOWN_TRANSACTION
+        }
+        return run_appended(code, in_parcel, out_parcel);
+    }
+    if code == TXN_WRITE_HORAE_QMI {
+        if !crate::perf_profile::current().v5_enabled() {
             return Err(-31); // STATUS_UNKNOWN_TRANSACTION
         }
         return run_appended(code, in_parcel, out_parcel);
@@ -329,8 +337,9 @@ fn run_appended(
             write_task_wake_info(out, &info)
         }
         TXN_SET_EXT_SCHED_PROP => {
+            // ColorOS 17 donor logs on open/write failure and always returns AStatus::ok().
             if let Args::TwoStr(first, second) = args {
-                perf_v4::set_ext_sched_prop(&first, &second)?;
+                let _ = perf_v4::set_ext_sched_prop(&first, &second);
             }
             write_ok_status(out)
         }
@@ -346,6 +355,12 @@ fn run_appended(
                 _ => (0, String::new()),
             };
             let rc = perf_v4::write_mm_parameters(scale, &value);
+            write_ok_status(out)?;
+            write_i32(out, rc)
+        }
+        TXN_WRITE_HORAE_QMI => {
+            let value = string_of(&args);
+            let rc = perf_v4::write_horae_qmi(&value);
             write_ok_status(out)?;
             write_i32(out, rc)
         }
@@ -385,6 +400,15 @@ fn run_special(
             };
             write_ok_status(out)?;
             return write_proc_mem_stat_ret(out, &ret);
+        }
+        "setFreqGoverner" => {
+            let (gov, policies) = match args {
+                Args::StrIntArray(g, p) => (g.as_str(), p.as_slice()),
+                _ => ("", &[][..]),
+            };
+            let rc = core::set_freq_governor(gov, policies);
+            write_ok_status(out)?;
+            return write_i32(out, rc);
         }
         _ => {}
     }
@@ -469,7 +493,7 @@ mod tests {
         for line in aidl.lines() {
             let trimmed = line.trim_start();
             let rest = ["int ", "void ", "String ", "long ", "boolean ",
-                        "ProcReqHal ", "ProcMemStatRet ", "OsvelteVersionRet "]
+                        "ProcReqHal ", "ProcMemStatRet ", "OsvelteVersionRet ", "TaskWakeInfo "]
                 .iter()
                 .find_map(|prefix| trimmed.strip_prefix(prefix));
             let Some(rest) = rest else { continue };
@@ -487,28 +511,26 @@ mod tests {
 
     #[test]
     fn every_method_with_parameters_is_in_some_arm() {
-        // Codes with at least one in-parameter, straight from the AIDL. A code
-        // present here but absent from every read_args arm would parse the
-        // request parcel against the wrong signature.
+        let base_args = codes_with_args();
         for (code, count) in aidl_in_params() {
             assert!(count < 5, "code {} has {} in-parameters: shape missing", code, count);
-            if count > 0 {
-                assert!(codes_with_args().contains(&code), "code {} has {} in-parameters but no read_args arm", code, count);
+            if code <= 169 && count > 0 {
+                assert!(base_args.contains(&code), "code {} has {} in-parameters but no read_args arm", code, count);
             }
         }
     }
 
     #[test]
     fn arg_arm_cover_exactly_matches_the_aidl_signatures() {
-        // The reverse direction: no arm may cover a code the AIDL says has no
-        // parameters, and the total must be 169 methods.
         let parsed = aidl_in_params();
-        assert_eq!(parsed.len(), 169, "the AIDL parse drifted");
-        for (code, count) in &parsed {
+        assert_eq!(parsed.len(), 175, "the V5 AIDL parse drifted");
+        for (code, count) in &parsed[..169] {
             let covered = codes_with_args().contains(code);
             let needs = *count > 0;
             assert_eq!(covered, needs, "code {}: covered={} but AIDL says {} in-params", code, covered, count);
         }
+        // Verify V2-V5 appended parameter counts (codes 170..=175)
+        assert_eq!(&parsed[169..175], &[(170, 3), (171, 2), (172, 2), (173, 1), (174, 2), (175, 1)]);
     }
 
     #[test]
@@ -555,7 +577,8 @@ mod tests {
         assert_eq!(TXN_SET_EXT_SCHED_PROP, 172);
         assert_eq!(TXN_READ_MM_PARAMETERS, 173);
         assert_eq!(TXN_WRITE_MM_PARAMETERS, 174);
-        for code in TXN_SET_WAKE_SEED_THREAD..=TXN_WRITE_MM_PARAMETERS {
+        assert_eq!(TXN_WRITE_HORAE_QMI, 175);
+        for code in TXN_SET_WAKE_SEED_THREAD..=TXN_WRITE_HORAE_QMI {
             assert!(nodes::plan_for(code).is_none());
             assert!(!codes_with_args().contains(&code));
         }
@@ -563,9 +586,12 @@ mod tests {
 
     #[test]
     fn appended_tail_is_closed_and_v1_stays_frozen() {
-        assert!(nodes::plan_for(175).is_none());
-        assert!(!crate::perf_profile::profile_from(Some(1), false).appended_enabled());
-        assert!(!crate::perf_profile::profile_from(None, false).appended_enabled());
-        assert!(crate::perf_profile::profile_from(None, true).appended_enabled());
+        assert!(nodes::plan_for(176).is_none());
+        assert!(!crate::perf_profile::profile_from(Some(1), false, false).appended_enabled());
+        assert!(!crate::perf_profile::profile_from(None, false, false).appended_enabled());
+        assert!(crate::perf_profile::profile_from(None, true, false).appended_enabled());
+        assert!(!crate::perf_profile::profile_from(None, true, false).v5_enabled());
+        assert!(crate::perf_profile::profile_from(Some(5), false, false).v5_enabled());
+        assert!(crate::perf_profile::profile_from(None, false, true).v5_enabled());
     }
 }

@@ -80,8 +80,21 @@ pub fn read_dir_first(cands: &[&str]) -> String {
     String::new()
 }
 
+/// Reject path-traversal attempts before substituting `%s` into `/proc/fs/ext4/%s/...`.
+pub fn is_safe_path_component(arg: &str) -> bool {
+    !arg.is_empty()
+        && arg != "."
+        && arg != ".."
+        && !arg.contains('/')
+        && !arg.contains('\0')
+        && !arg.contains("..")
+}
+
 /// `read_first` with the string argument substituted into `%s`.
 pub fn read_first_sub(cands: &[&str], arg: &str) -> String {
+    if !is_safe_path_component(arg) {
+        return String::new();
+    }
     for cand in cands {
         let text = io_shim::read(&subst(cand, arg));
         if !text.is_empty() {
@@ -259,6 +272,26 @@ mod tests {
             std::fs::read_to_string(format!("{}/proc/node", root)).unwrap(),
             "-3"
         );
+        io_shim::clear_test_root();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_first_sub_rejects_path_traversal() {
+        let _g = io_shim::test_lock();
+        let root = "/tmp/perf_nodes_traversal";
+        let _ = std::fs::remove_dir_all(root);
+        std::fs::create_dir_all(format!("{}/proc/fs/ext4/sda1", root)).unwrap();
+        std::fs::write(format!("{}/proc/fs/ext4/sda1/mb_groups", root), "ok\n").unwrap();
+        std::fs::write(format!("{}/proc/secret", root), "leaked\n").unwrap();
+        io_shim::set_test_root(root);
+
+        assert_eq!(read_first_sub(&["/proc/fs/ext4/%s/mb_groups"], "sda1"), "ok\n");
+        assert_eq!(read_first_sub(&["/proc/fs/ext4/%s/mb_groups"], "../../../secret"), "");
+        assert_eq!(read_first_sub(&["/proc/fs/ext4/%s/mb_groups"], ".."), "");
+        assert_eq!(read_first_sub(&["/proc/fs/ext4/%s/mb_groups"], "a/b"), "");
+        assert_eq!(read_first_sub(&["/proc/fs/ext4/%s/mb_groups"], ""), "");
+
         io_shim::clear_test_root();
         let _ = std::fs::remove_dir_all(root);
     }

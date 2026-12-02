@@ -1,6 +1,5 @@
-// Reconstructed parcelable. Types + order match the shipped serializer
-// (ProcMemStatRet::readFromParcel: readInt32, readInt32, readParcelableArray
-// of ProcMemStat). Names are inferred and wire-irrelevant.
+// Verified against ColorOS 17 vendor.oplus.hardware.performance-V5-ndk.so
+// (ProcMemStatRet::writeToParcel: int32 status, ProcMemStat[] arrMs).
 package vendor.oplus.hardware.performance;
 
 import vendor.oplus.hardware.performance.ProcMemStat;
@@ -8,6 +7,5 @@ import vendor.oplus.hardware.performance.ProcMemStat;
 @VintfStability
 parcelable ProcMemStatRet {
     int status;
-    int count;
-    ProcMemStat[] stats;
+    ProcMemStat[] arrMs;
 }

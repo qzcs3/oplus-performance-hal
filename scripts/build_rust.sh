@@ -11,8 +11,8 @@ W=$(cd "$(dirname "$0")/.." && pwd)
 # Platform libraries come from the ROM/vendor tree. The crate's linker config
 # resolves libbinder_ndk.so through a local symlink so no absolute path is baked
 # into the repository.
-ROM_TREE="${ROM_TREE:-$W/../vendor-tree}"
-NDK="${ANDROID_NDK_HOME:-${NDK:-/opt/android-sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64}}"
+ROM_TREE="${ROM_TREE:-$W/../../../target}"
+NDK="${ANDROID_NDK_HOME:-${NDK:-/home/spize/dev/Android/Sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64}}"
 BINDER="$ROM_TREE/system/system/lib64/libbinder_ndk.so"
 [[ -f "$BINDER" ]] || BINDER="$ROM_TREE/vendor/lib64/libbinder_ndk.so"
 [[ -f "$BINDER" ]] || { echo "libbinder_ndk.so not found under ROM_TREE=$ROM_TREE" >&2; exit 1; }
@@ -41,7 +41,7 @@ ls -la "$DST"
 echo
 echo "=== identity (service name, interface hash, log tag) ==="
 for s in "vendor.oplus.hardware.performance.IPerformance/default" \
-         "a1051705ca91eedbba19076e9adacaae43014172" \
+         "ae5dbae1f1d35dcb2c795c46ea9d9950f813e739" \
          "OplusPerfHAL"; do
     n=$("$NDK/bin/llvm-strings" "$DST" | grep -c -F "$s")
     [[ "$n" -ge 1 ]] || { echo "MISSING identity string: $s" >&2; exit 1; }

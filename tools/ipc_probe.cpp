@@ -1,216 +1,352 @@
 // OplusPerf/tools/ipc_probe.cpp
 //
-// End-to-end wire-compatibility probe. The client here is generated from the
-// RECONSTRUCTED aidl/ (transaction codes 1..169, as extracted from the shipped
-// binary), and it calls the LIVE stock service on the device. If the response
-// statuses are OK and the payload shapes are sane, the reconstructed interface
-// dispatches correctly against the shipped HAL — that is the compatibility
-// proof on real hardware.
-//
-// READ-ONLY methods only: nothing here mutates device state.
-#include <android/binder_manager.h>
-#include <android/binder_process.h>
+// End-to-end ColorOS 17 V5 wire-compatibility & A52s SM7325 hardware probe.
+// Calls the live IPerformance service (default or OPLUS_PERF_INSTANCE suffix)
+// over real Android Binder and asserts V5 version/hash, parcelable wire
+// formats, SM7325/Adreno 642L/UFS/F2FS/DDR telemetry, and safe negative/edge
+// behavior without mutating any persistent device state.
+#include <android/binder_ibinder.h>
+#include <android/binder_status.h>
+
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <unistd.h>
 #include <vector>
 
+#include <aidl/vendor/oplus/hardware/performance/BpPerformance.h>
 #include <aidl/vendor/oplus/hardware/performance/IPerformance.h>
+#include <aidl/vendor/oplus/hardware/performance/MmWatermarkScale.h>
+#include <aidl/vendor/oplus/hardware/performance/OsvelteVersionRet.h>
+#include <aidl/vendor/oplus/hardware/performance/ProcMemStatRet.h>
+#include <aidl/vendor/oplus/hardware/performance/ProcReqHal.h>
+#include <aidl/vendor/oplus/hardware/performance/TaskWakeInfo.h>
+#include "../src/PerfHal.h"
 
+extern "C" {
+AIBinder* AServiceManager_checkService(const char* instance);
+void ABinderProcess_startThreadPool(void);
+}
+
+using aidl::vendor::oplus::hardware::performance::BpPerformance;
 using aidl::vendor::oplus::hardware::performance::IPerformance;
+using aidl::vendor::oplus::hardware::performance::MmWatermarkScale;
 using aidl::vendor::oplus::hardware::performance::OsvelteVersionRet;
 using aidl::vendor::oplus::hardware::performance::ProcMemStatRet;
 using aidl::vendor::oplus::hardware::performance::ProcReqHal;
+using aidl::vendor::oplus::hardware::performance::TaskWakeInfo;
 
-static const char* kName = "vendor.oplus.hardware.performance.IPerformance/default";
+static const char* kDescriptor = "vendor.oplus.hardware.performance.IPerformance";
+static const char* kExpectedHash = "ae5dbae1f1d35dcb2c795c46ea9d9950f813e739";
 
 #define P(fmt, ...) printf(fmt "\n", ##__VA_ARGS__)
 
-int main() {
+int main(int argc, char** argv) {
     ABinderProcess_startThreadPool();
 
-    AIBinder* raw = AServiceManager_checkService(kName);
-    if (raw == nullptr) {
-        P("FAIL: %s not found (AServiceManager_checkService returned null)", kName);
-        return 2;
-    }
-    P("OK: found %s", kName);
+    std::shared_ptr<PerfHal> local_hal;
+    std::shared_ptr<IPerformance> svc;
+    if (argc > 1 && std::strcmp(argv[1], "--local") == 0) {
+        // Force full AParcel + AIBinder_transact + onTransact wire round-trip
+        // against a live in-process PerfHal instance on real A52s hardware.
+        local_hal = ::ndk::SharedRefBase::make<PerfHal>();
+        ::ndk::SpAIBinder binder = local_hal->asBinder();
+        svc = ::ndk::SharedRefBase::make<BpPerformance>(binder);
+        P("OK: running in --local full-AParcel transact loopback mode");
+    } else {
+        std::string instance = std::string(kDescriptor) + "/default";
+        if (const char* suffix = std::getenv("OPLUS_PERF_INSTANCE"); suffix && suffix[0] != '\0') {
+            instance = std::string(kDescriptor) + "/" + suffix;
+        }
 
-    ::ndk::SpAIBinder binder(raw);
-    auto svc = IPerformance::fromBinder(binder);
-    if (svc == nullptr) {
-        P("FAIL: fromBinder returned null");
-        return 2;
+        AIBinder* raw = AServiceManager_checkService(instance.c_str());
+        if (raw == nullptr) {
+            P("FAIL: %s not found (AServiceManager_checkService returned null)", instance.c_str());
+            return 2;
+        }
+        P("OK: found %s", instance.c_str());
+
+        ::ndk::SpAIBinder binder(raw);
+        svc = IPerformance::fromBinder(binder);
+        if (svc == nullptr) {
+            P("FAIL: fromBinder returned null");
+            return 2;
+        }
     }
 
     int fails = 0;
-    auto note = [&](const char* what, int code) {
-        if (code != 0) {
-            P("  %-26s EXCEPTION code=%d", what, code);
+    auto check_st = [&](const char* what, const ::ndk::ScopedAStatus& st) -> bool {
+        if (!st.isOk()) {
+            P("  FAIL %-30s status=%s", what, st.getDescription().c_str());
             ++fails;
+            return false;
+        }
+        return true;
+    };
+    auto expect = [&](const char* what, bool cond, const char* detail) {
+        if (!cond) {
+            P("  FAIL %-30s (%s)", what, detail);
+            ++fails;
+        } else {
+            P("  PASS %-30s -> %s", what, detail);
         }
     };
 
-    // --- String-returning methods (code 115, 62, 36) ---
+    // 1. V5 interface version & hash
     {
-        std::string v;
-        auto st = svc->readVersion(&v);
-        note("readVersion", (int)st.getExceptionCode());
-        P("  readVersion              -> '%s'", v.c_str());
+        int32_t ver = -1;
+        auto st = svc->getInterfaceVersion(&ver);
+        if (check_st("getInterfaceVersion", st)) {
+            expect("getInterfaceVersion==5", ver == 5, std::to_string(ver).c_str());
+        }
     }
     {
-        std::string v;
-        auto st = svc->getionwait(&v);
-        note("getionwait", (int)st.getExceptionCode());
-        P("  getionwait               -> '%s'", v.c_str());
-    }
-    {
-        std::string v;
-        auto st = svc->getHICpuInfo(&v);
-        note("getHICpuInfo", (int)st.getExceptionCode());
-        P("  getHICpuInfo             -> %zu bytes", v.size());
+        std::string hash;
+        auto st = svc->getInterfaceHash(&hash);
+        if (check_st("getInterfaceHash", st)) {
+            expect("getInterfaceHash==V5", hash == kExpectedHash, hash.c_str());
+        }
     }
 
-    // --- int-returning methods (code 47, 23, 52, 25, 55) ---
+    // 2. A52s SM7325 hardware telemetry reads
     {
-        int32_t v = -1;
-        auto st = svc->getKernelVersion(&v);
-        note("getKernelVersion", (int)st.getExceptionCode());
-        P("  getKernelVersion          -> %d", v);
+        int32_t kv = -1;
+        auto st = svc->getKernelVersion(&kv);
+        if (check_st("getKernelVersion", st)) {
+            expect("getKernelVersion==504", kv == 504, std::to_string(kv).c_str());
+        }
     }
     {
-        int32_t v = -1;
-        auto st = svc->existMemMonitor(&v);
-        note("existMemMonitor", (int)st.getExceptionCode());
-        P("  existMemMonitor           -> %d", v);
+        std::string v;
+        auto st = svc->getDdrResidency(&v);
+        if (check_st("getDdrResidency", st)) {
+            expect("getDdrResidency non-empty", !v.empty(),
+                   (std::to_string(v.size()) + " bytes").c_str());
+        }
     }
     {
-        int32_t v = -1;
-        auto st = svc->getOswapVersion(&v);
-        note("getOswapVersion", (int)st.getExceptionCode());
-        P("  getOswapVersion           -> %d", v);
+        std::string v;
+        auto st = svc->getDevinfoUfsInfo(&v);
+        if (check_st("getDevinfoUfsInfo", st)) {
+            expect("getDevinfoUfsInfo non-empty", !v.empty(), v.c_str());
+        }
     }
     {
-        int32_t v = -1;
-        auto st = svc->getAcmOpstat(&v);
-        note("getAcmOpstat", (int)st.getExceptionCode());
-        P("  getAcmOpstat              -> %d", v);
+        std::string v;
+        auto st = svc->getDevinfoUfsVersionInfo(&v);
+        if (check_st("getDevinfoUfsVersionInfo", st)) {
+            expect("getDevinfoUfsVersionInfo", !v.empty(), v.c_str());
+        }
     }
     {
-        int32_t v = -1;
-        auto st = svc->getUfsplusTwStatus(&v);
-        note("getUfsplusTwStatus", (int)st.getExceptionCode());
-        P("  getUfsplusTwStatus        -> %d", v);
+        std::string v;
+        auto st = svc->getF2fsMovedBlks(&v);
+        if (check_st("getF2fsMovedBlks", st)) {
+            bool all_digits = !v.empty();
+            for (char c : v) if (c < '0' || c > '9') all_digits = false;
+            expect("getF2fsMovedBlks digits", all_digits, v.c_str());
+        }
+    }
+    {
+        std::string v;
+        auto st = svc->readSgeFreqInfo(&v);
+        if (check_st("readSgeFreqInfo", st)) {
+            long hz = std::strtol(v.c_str(), nullptr, 10);
+            expect("readSgeFreqInfo Adreno642L", hz >= 180000000 && hz <= 560000000, v.c_str());
+        }
+    }
+    {
+        std::string v;
+        auto st = svc->readSgeInfo(&v);
+        if (check_st("readSgeInfo", st)) {
+            expect("readSgeInfo Adreno642L", !v.empty(), v.c_str());
+        }
     }
 
-    // --- remapped-to-MTK probes (these had no OPlus node on this kernel) ---
     {
         std::string v;
-        auto st = svc->readJankCpuLoad(&v);
-        note("readJankCpuLoad", (int)st.getExceptionCode());
-        P("  readJankCpuLoad           -> '%s'", v.c_str());
+        auto st = svc->getDevinfoDDRInfo(&v);
+        if (check_st("getDevinfoDDRInfo", st)) {
+            bool not_residency = (v.find("LPM 1:") == std::string::npos);
+            expect("getDevinfoDDRInfo not LPM dump", not_residency,
+                   v.empty() ? "<empty>" : v.c_str());
+        }
     }
     {
         std::string v;
-        auto st = svc->readJankCpuIndicator(&v);
-        note("readJankCpuIndicator", (int)st.getExceptionCode());
-        P("  readJankCpuIndicator      -> '%s'", v.c_str());
+        auto st = svc->readStorageFeature("f2fs", "userdata", "stat", &v);
+        if (check_st("readStorageFeature", st)) {
+            expect("readStorageFeature dynamic F2FS", !v.empty(),
+                   (std::to_string(v.size()) + " bytes").c_str());
+        }
+    }
+    {
+        int32_t rc = -1;
+        auto st = svc->hybridswap_memcg_para_write(0, "apps", "60", &rc);
+        if (check_st("hybridswap_memcg_para_write", st)) {
+            expect("hybridswap_memcg_para_write==0", rc == 0, std::to_string(rc).c_str());
+        }
     }
     {
         std::string v;
-        auto st = svc->readJankCpuInfo(&v);
-        note("readJankCpuInfo", (int)st.getExceptionCode());
-        P("  readJankCpuInfo           -> %zu bytes", v.size());
-    }
-    {
-        std::string v;
-        auto st = svc->readIOBacktrace(&v);
-        note("readIOBacktrace", (int)st.getExceptionCode());
-        P("  readIOBacktrace           -> %zu bytes", v.size());
-    }
-    {
-        std::string v;
-        auto st = svc->getUfsSignalRecordUpload(&v);
-        note("getUfsSignalRecordUpload", (int)st.getExceptionCode());
-        P("  getUfsSignalRecordUpload  -> %zu bytes", v.size());
-    }
-    {
-        std::string v;
-        auto st = svc->readSchedInfoThreshold(&v);
-        note("readSchedInfoThreshold", (int)st.getExceptionCode());
-        P("  readSchedInfoThreshold    -> %zu bytes", v.size());
+        auto st = svc->getExt4FragScore("../../../version", &v);
+        if (check_st("getExt4FragScore traversal", st)) {
+            expect("getExt4FragScore blocks ..", v.empty(),
+                   v.empty() ? "<blocked>" : v.c_str());
+        }
     }
 
-    // --- methods whose fallback node is a directory or a write-only procfs
-    // node: these are the ones the node-existence sweep flagged as present but
-    // not readable as plain files, so probe them explicitly.
+    // 3. Parcelable wire round-trips (OsvelteVersionRet, ProcReqHal, ProcMemStatRet)
     {
-        std::string v;
-        auto st = svc->readPidsSet(&v);
-        note("readPidsSet", (int)st.getExceptionCode());
-        P("  readPidsSet               -> %zu bytes%s", v.size(),
-          v.empty() ? "  (EMPTY - fallback is write-only)" : "");
+        OsvelteVersionRet r {};
+        auto st = svc->readOsvelteVersion(&r);
+        if (check_st("readOsvelteVersion", st)) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "status=%d %d.%d", r.status, r.major, r.minor);
+            expect("readOsvelteVersion", r.status == 0 && r.major == 1 && r.minor == 0, buf);
+        }
     }
     {
-        std::string v;
-        auto st = svc->readTidsSet(&v);
-        note("readTidsSet", (int)st.getExceptionCode());
-        P("  readTidsSet               -> %zu bytes%s", v.size(),
-          v.empty() ? "  (EMPTY - fallback is write-only)" : "");
+        ProcReqHal r {};
+        auto st = svc->getHIAllocWait(&r);
+        if (check_st("getHIAllocWait", st)) {
+            expect("getHIAllocWait PSI", !r.proc.empty(),
+                   (std::to_string(r.proc.size()) + " bytes").c_str());
+        }
     }
     {
-        std::string v;
-        auto st = svc->readTaskCpustatsEnable(&v);
-        note("readTaskCpustatsEnable", (int)st.getExceptionCode());
-        P("  readTaskCpustatsEnable    -> %zu bytes%s", v.size(),
-          v.empty() ? "  (EMPTY - fallback is write-only)" : "");
+        ProcMemStatRet r {};
+        auto st = svc->readMemoryByPids({static_cast<int32_t>(getpid())}, 0, &r);
+        if (check_st("readMemoryByPids(self)", st)) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "status=%d count=%zu pss=%d vss=%d fds=%d",
+                          r.status, r.arrMs.size(),
+                          r.arrMs.empty() ? -1 : r.arrMs[0].pss,
+                          r.arrMs.empty() ? -1 : r.arrMs[0].vss,
+                          r.arrMs.empty() ? -1 : r.arrMs[0].nrFds);
+            expect("readMemoryByPids(self)",
+                   r.status == 0 && r.arrMs.size() == 1 && r.arrMs[0].vss > 0, buf);
+        }
     }
     {
-        std::string v;
-        auto st = svc->readStorageFeature("", "", "", &v);
-        note("readStorageFeature", (int)st.getExceptionCode());
-        P("  readStorageFeature        -> %zu bytes%s", v.size(),
-          v.empty() ? "  (EMPTY - fallback is a directory)" : "");
+        ProcMemStatRet r {};
+        auto st = svc->readMemoryByPids({1}, 0, &r);
+        if (check_st("readMemoryByPids(init)", st)) {
+            int16_t oom = r.arrMs.empty() ? 0 : static_cast<int16_t>(r.arrMs[0].oomScoreAdj);
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "status=%d comm=%s oom=%d file=%d shmem=%d vss=%d",
+                          r.status,
+                          r.arrMs.empty() ? "" : r.arrMs[0].comm.c_str(),
+                          static_cast<int>(oom),
+                          r.arrMs.empty() ? -1 : r.arrMs[0].file,
+                          r.arrMs.empty() ? -1 : r.arrMs[0].shmem,
+                          r.arrMs.empty() ? -1 : r.arrMs[0].vss);
+            expect("readMemoryByPids(1) oom=-1000",
+                   r.status == 0 && r.arrMs.size() == 1 && oom == -1000 &&
+                   r.arrMs[0].file > 0 && r.arrMs[0].vss > 0, buf);
+        }
+    }
+    {
+        ProcMemStatRet r {};
+        auto st = svc->readMemoryByPids({}, 0, &r);
+        if (check_st("readMemoryByPids(empty->all)", st)) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "status=%d count=%zu", r.status, r.arrMs.size());
+            expect("readMemoryByPids({}) enumerates",
+                   r.status == 0 && !r.arrMs.empty() && r.arrMs.size() <= 400, buf);
+        }
+    }
+    {
+        ProcMemStatRet r {};
+        auto st = svc->readMemoryByPids({-1, 0}, 0, &r);
+        if (check_st("readMemoryByPids(non-pos)", st)) {
+            expect("readMemoryByPids({-1,0}) empty", r.status == 0 && r.arrMs.empty(),
+                   std::to_string(r.arrMs.size()).c_str());
+        }
+    }
+    {
+        ProcMemStatRet r {};
+        auto st = svc->readMemoryByUids({0}, 0, &r);
+        if (check_st("readMemoryByUids(0)", st)) {
+            bool all_root = !r.arrMs.empty();
+            for (const auto& m : r.arrMs) {
+                if (m.uid != 0 || m.pid <= 0) all_root = false;
+            }
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "status=%d count=%zu", r.status, r.arrMs.size());
+            expect("readMemoryByUids(0) per-proc", r.status == 0 && all_root, buf);
+        }
     }
 
-    // --- bool-returning method (code 69) ---
+    // 4. V2-V5 appended methods (codes 170..175)
     {
-        bool v = true;
-        auto st = svc->isJankTaskTrackEnable(&v);
-        note("isJankTaskTrackEnable", (int)st.getExceptionCode());
-        P("  isJankTaskTrackEnable     -> %d", (int)v);
+        int32_t rc = 0;
+        auto st = svc->setWakeSeedThread("probe", true, false, &rc);
+        if (check_st("setWakeSeedThread(170)", st)) {
+            expect("setWakeSeedThread absent=-2", rc == -2, std::to_string(rc).c_str());
+        }
+    }
+    {
+        TaskWakeInfo info {};
+        auto st = svc->getWakeThreadsAffinityOrdered("probe", 8, &info);
+        if (check_st("getWakeThreads(171)", st)) {
+            expect("getWakeThreads ret=-1 empty", info.ret == -1 && info.list.empty(),
+                   std::to_string(info.ret).c_str());
+        }
+    }
+    {
+        auto st = svc->setExtSchedProp("top", "0");
+        if (check_st("setExtSchedProp(172)", st)) {
+            expect("setExtSchedProp STATUS_OK", true, "OK");
+        }
+    }
+    {
+        std::string v;
+        auto st = svc->readMMParameters(MmWatermarkScale::WATERMARK_SCALE_FACTOR, &v);
+        if (check_st("readMMParameters(0)(173)", st)) {
+            expect("readMMParameters(0) numeric", std::strtol(v.c_str(), nullptr, 10) > 0, v.c_str());
+        }
+        std::string errv;
+        auto st2 = svc->readMMParameters(static_cast<MmWatermarkScale>(1), &errv);
+        if (check_st("readMMParameters(1)(173)", st2)) {
+            expect("readMMParameters(1)==-ERROR", errv == "-ERROR", errv.c_str());
+        }
+    }
+    {
+        int32_t rc1 = 0, rc2 = 0, rc3 = 0;
+        auto st1 = svc->writeMMParameters(static_cast<MmWatermarkScale>(1), "100", &rc1);
+        auto st2 = svc->writeMMParameters(MmWatermarkScale::WATERMARK_SCALE_FACTOR, "9999", &rc2);
+        auto st3 = svc->writeMMParameters(MmWatermarkScale::WATERMARK_SCALE_FACTOR, "100abc", &rc3);
+        if (check_st("writeMMParameters invalid scale", st1) &&
+            check_st("writeMMParameters invalid range", st2) &&
+            check_st("writeMMParameters trailing junk", st3)) {
+            expect("writeMMParameters rejects bad", rc1 == -22 && rc2 == -22 && rc3 == -22,
+                   (std::to_string(rc1) + "," + std::to_string(rc2) + "," + std::to_string(rc3)).c_str());
+        }
+    }
+    {
+        int32_t rc = 0;
+        auto st = svc->writeHoraeQmi("probe", &rc);
+        if (check_st("writeHoraeQmi(175)", st)) {
+            expect("writeHoraeQmi absent=-2", rc == -2, std::to_string(rc).c_str());
+        }
+    }
+    {
+        int32_t rc_gov = 0, rc_pol = 0, rc_empty = -1;
+        auto st1 = svc->setFreqGoverner("nonexistent_gov", {0}, &rc_gov);
+        auto st2 = svc->setFreqGoverner("schedutil", {6}, &rc_pol);
+        auto st3 = svc->setFreqGoverner("schedutil", {}, &rc_empty);
+        if (check_st("setFreqGoverner bad gov", st1) &&
+            check_st("setFreqGoverner bad policy", st2) &&
+            check_st("setFreqGoverner empty", st3)) {
+            expect("setFreqGoverner -22/-2/0",
+                   rc_gov == -22 && rc_pol == -2 && rc_empty == 0,
+                   (std::to_string(rc_gov) + "," + std::to_string(rc_pol) + "," + std::to_string(rc_empty)).c_str());
+        }
     }
 
-    // --- struct-returning methods: these exercise the parcelable layouts ---
-    {
-        OsvelteVersionRet v{};
-        auto st = svc->readOsvelteVersion(&v);
-        note("readOsvelteVersion", (int)st.getExceptionCode());
-        P("  readOsvelteVersion        -> v=%d major=%d minor=%d patch=%d", v.version, v.major,
-          v.minor, v.patch);
-    }
-    {
-        ProcReqHal v{};
-        auto st = svc->getHIDState(&v);
-        note("getHIDState", (int)st.getExceptionCode());
-        P("  getHIDState               -> reqId=%d target='%s' stats=%zu", v.reqId,
-          v.target.c_str(), v.stats.size());
-    }
-    {
-        ProcMemStatRet v{};
-        std::vector<int32_t> pids{getpid()};
-        auto st = svc->readMemoryByPids(pids, 0, &v);
-        note("readMemoryByPids", (int)st.getExceptionCode());
-        P("  readMemoryByPids          -> status=%d count=%d stats=%zu", v.status, v.count,
-          v.stats.size());
-    }
-
-    P("");
-    if (fails == 0) {
-        P("RESULT: all probes dispatched cleanly -> reconstructed interface is wire-compatible "
-          "with the live stock HAL");
-        return 0;
-    }
-    P("RESULT: %d probe(s) raised a binder exception", fails);
-    return 1;
+    P("\nSUMMARY: %s (%d failures)", fails == 0 ? "ALL_PASS" : "FAILED", fails);
+    return fails == 0 ? 0 : 1;
 }

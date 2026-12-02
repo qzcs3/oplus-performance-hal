@@ -79,6 +79,8 @@ extern "C" {
     ) -> *mut AIBinder_Class;
     pub fn AIBinder_new(class: *mut AIBinder_Class, args: *mut c_void) -> *mut AIBinder;
     pub fn AIBinder_getUserData(binder: *mut AIBinder) -> *mut c_void;
+    // android/binder_stability.h (mandatory for @VintfStability vendor HALs)
+    pub fn AIBinder_markVintfStability(binder: *mut AIBinder);
 
     // android/binder_manager.h (platform header)
     pub fn AServiceManager_addService(

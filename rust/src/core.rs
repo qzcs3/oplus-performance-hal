@@ -10,17 +10,6 @@ use crate::nodeconv;
 use crate::nodes::Plan;
 use crate::parcelables::{osvelte_version, stat_ret, ProcMemStat, ProcMemStatRet};
 
-/// Field name -> the `smaps[_rollup]` key it is summed from. The order is the
-/// order fields are summed in, which matters only for readability.
-const SMAPS_FIELDS: [(&str, &str); 6] = [
-    ("pss", "Pss:"),
-    ("swap", "Swap:"),
-    ("swap_rss", "SwapPss:"),
-    ("anon", "Anonymous:"),
-    ("file", "FilePmdMapped:"),
-    ("shmem", "ShmemPmdMapped:"),
-];
-
 /// Sum one field of a smaps dump, in kB. `None` when the field is absent —
 /// which the caller turns into 0, matching the C++ which tested `< 0`.
 pub fn sum_smaps_field(text: &str, key: &str) -> Option<i64> {
@@ -50,6 +39,10 @@ pub fn sum_smaps_field(text: &str, key: &str) -> Option<i64> {
     }
 }
 
+/// Maximum processes enumerated when `readMemoryByPids` receives an empty slice
+/// or `readMemoryByUids` scans `/proc` (matches donor 0x190 = 400 cap).
+pub const MAX_PROC_ENUM: usize = 400;
+
 /// Build a record from a `smaps`/`smaps_rollup` dump. Absent fields read 0.
 fn stat_from_smaps(
     pid: i32,
@@ -57,82 +50,127 @@ fn stat_from_smaps(
     oom_score_adj: u16,
     uid: i32,
     ppid: i32,
+    vss: i32,
+    nr_fds: i32,
     dump: &str,
 ) -> ProcMemStat {
-    let mut stat = ProcMemStat {
+    let file_kb = sum_smaps_field(dump, "Pss_File:")
+        .or_else(|| sum_smaps_field(dump, "FilePmdMapped:"))
+        .unwrap_or(0)
+        .max(0) as i32;
+    let shmem_kb = sum_smaps_field(dump, "Pss_Shmem:")
+        .or_else(|| sum_smaps_field(dump, "ShmemPmdMapped:"))
+        .unwrap_or(0)
+        .max(0) as i32;
+    ProcMemStat {
         pid,
         comm,
         oom_score_adj,
+        nr_fds,
         uid,
         ppid,
+        vss,
+        pss: sum_smaps_field(dump, "Pss:").unwrap_or(0).max(0) as i32,
+        swap: sum_smaps_field(dump, "Swap:").unwrap_or(0).max(0) as i32,
+        swap_rss: sum_smaps_field(dump, "SwapPss:").unwrap_or(0).max(0) as i32,
+        anon: sum_smaps_field(dump, "Anonymous:").unwrap_or(0).max(0) as i32,
+        file: file_kb,
+        shmem: shmem_kb,
         ..Default::default()
-    };
-    for (field, key) in SMAPS_FIELDS {
-        let value = sum_smaps_field(dump, key).unwrap_or(0).max(0) as i32;
-        match field {
-            "pss" => stat.pss = value,
-            "swap" => stat.swap = value,
-            "swap_rss" => stat.swap_rss = value,
-            "anon" => stat.anon = value,
-            "file" => stat.file = value,
-            "shmem" => stat.shmem = value,
-            _ => {}
-        }
     }
-    stat
 }
 
 fn read_process_comm(pid: i32) -> String {
     io_shim::read(&format!("/proc/{}/comm", pid))
-        .trim_end_matches('\n')
+        .trim_end_matches(['\n', '\r'])
         .to_string()
 }
 
+/// Donor (0x255f0) bit-casts signed int16_t `oom_score_adj` (-1000..+1000) into
+/// AIDL `char` (`u16`) via raw 16-bit load/store; negative values must NOT be
+/// clamped to 0.
 fn read_process_oom_score_adj(pid: i32) -> u16 {
     let text = io_shim::read(&format!("/proc/{}/oom_score_adj", pid));
     if text.is_empty() {
         return 0;
     }
-    nodeconv::parse_leading_int(&text).clamp(0, u16::MAX as i32) as u16
+    let clamped = nodeconv::parse_leading_int(&text).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    clamped as u16
 }
 
-fn read_process_uid_ppid(pid: i32) -> (i32, i32) {
-    let status = io_shim::read(&format!("/proc/{}/status", pid));
+fn read_process_status_fields(status: &str) -> (i32, i32, i32) {
     (
-        parse_status_uid(&status).unwrap_or(0),
-        parse_status_ppid(&status).unwrap_or(0),
+        parse_status_uid(status).unwrap_or(0),
+        parse_status_ppid(status).unwrap_or(0),
+        parse_status_int(status, "VmSize:").unwrap_or(0).max(0),
     )
+}
+
+fn read_proc_mem_stat(pid: i32, preloaded_status: Option<&str>) -> Option<ProcMemStat> {
+    if pid <= 0 {
+        return None;
+    }
+    let owned_status;
+    let status = match preloaded_status {
+        Some(s) => s,
+        None => {
+            owned_status = io_shim::read(&format!("/proc/{}/status", pid));
+            &owned_status
+        }
+    };
+    let rollup = io_shim::read(&format!("/proc/{}/smaps_rollup", pid));
+    let dump = if rollup.is_empty() {
+        io_shim::read(&format!("/proc/{}/smaps", pid))
+    } else {
+        rollup
+    };
+    let comm = read_process_comm(pid);
+    let oom_score_adj = read_process_oom_score_adj(pid);
+    let (uid, ppid, vss) = read_process_status_fields(status);
+    let nr_fds = io_shim::count_dir_entries(&format!("/proc/{}/fd", pid));
+
+    if dump.is_empty() {
+        return stat_from_statm(pid, comm, oom_score_adj, uid, ppid, nr_fds);
+    }
+    Some(stat_from_smaps(
+        pid,
+        comm,
+        oom_score_adj,
+        uid,
+        ppid,
+        vss,
+        nr_fds,
+        &dump,
+    ))
 }
 
 /// `readMemoryByPids` — per-process memory.
 ///
-/// The OPlus node was a per-uid memcg file. This kernel's memcg is per
-/// app-group, so the honest per-process source is `/proc/<pid>/smaps_rollup`,
-/// falling back to `/proc/<pid>/smaps`, falling back to `/proc/<pid>/statm`
-/// (which matters in practice: the HAL runs in a generic `hal_*` domain that is
-/// denied the per-process smaps, while statm is world-readable).
+/// Verified against ColorOS 17 donor `Performance::readMemoryByPids`:
+///   * `status == 0` on success (`1` on error)
+///   * empty `pids` enumerates `/proc/<pid>` up to `MAX_PROC_ENUM` (400)
+///   * `pid <= 0` is skipped safely
 pub fn read_memory_by_pids(pids: &[i32]) -> ProcMemStatRet {
     let mut stats: Vec<ProcMemStat> = Vec::new();
-    for pid in pids.iter().copied() {
-        let rollup = io_shim::read(&format!("/proc/{}/smaps_rollup", pid));
-        let dump = if rollup.is_empty() {
-            io_shim::read(&format!("/proc/{}/smaps", pid))
-        } else {
-            rollup
-        };
-        let comm = read_process_comm(pid);
-        let oom_score_adj = read_process_oom_score_adj(pid);
-        let (uid, ppid) = read_process_uid_ppid(pid);
-
-        if dump.is_empty() {
-            if let Some(stat) = stat_from_statm(pid, comm, oom_score_adj, uid, ppid) {
-                stats.push(stat);
+    if pids.is_empty() {
+        for name in io_shim::numeric_dirs("/proc") {
+            if stats.len() >= MAX_PROC_ENUM {
+                break;
             }
-            continue;
+            if let Ok(pid) = name.parse::<i32>() {
+                if let Some(st) = read_proc_mem_stat(pid, None) {
+                    stats.push(st);
+                }
+            }
         }
-        stats.push(stat_from_smaps(pid, comm, oom_score_adj, uid, ppid, &dump));
+        return stat_ret(0, stats);
     }
-    stat_ret(1, stats)
+    for pid in pids.iter().copied() {
+        if let Some(st) = read_proc_mem_stat(pid, None) {
+            stats.push(st);
+        }
+    }
+    stat_ret(0, stats)
 }
 
 /// statm: size resident shared text lib data dt, in pages. PSS is not in statm,
@@ -143,6 +181,7 @@ fn stat_from_statm(
     oom_score_adj: u16,
     uid: i32,
     ppid: i32,
+    nr_fds: i32,
 ) -> Option<ProcMemStat> {
     let text = io_shim::read(&format!("/proc/{}/statm", pid));
     if text.is_empty() {
@@ -160,6 +199,7 @@ fn stat_from_statm(
         pid,
         comm,
         oom_score_adj,
+        nr_fds,
         uid,
         ppid,
         vss: fields[0].saturating_mul(page_kib) as i32,
@@ -169,52 +209,34 @@ fn stat_from_statm(
     })
 }
 
-/// `readMemoryByUids` — per-uid memory, as the sum of every process's
-/// smaps_rollup grouped by the process's real uid. One /proc walk serves all
-/// requested uids.
+/// `readMemoryByUids` — per-process memory for every process owned by any uid
+/// in `uids`, matching ColorOS 17 donor `Performance::readMemoryByUids`:
+///   * `status == 0` on success (`1` on error)
+///   * one `ProcMemStat` record per matching process (capped at `MAX_PROC_ENUM`)
 pub fn read_memory_by_uids(uids: &[i32]) -> ProcMemStatRet {
     if uids.is_empty() {
-        return stat_ret(1, Vec::new());
+        return stat_ret(0, Vec::new());
     }
-    let mut totals: Vec<i64> = vec![0; uids.len()];
-    let mut psss: Vec<i64> = vec![0; uids.len()];
-    let mut procs: Vec<i32> = vec![0; uids.len()];
-
+    let mut stats: Vec<ProcMemStat> = Vec::new();
     for name in io_shim::numeric_dirs("/proc") {
+        if stats.len() >= MAX_PROC_ENUM {
+            break;
+        }
+        let Ok(pid) = name.parse::<i32>() else {
+            continue;
+        };
         let status = io_shim::read(&format!("/proc/{}/status", name));
         let Some(uid) = parse_status_uid(&status) else {
             continue;
         };
-        let Some(slot) = uids.iter().position(|u| *u == uid) else {
-            continue;
-        };
-        let rollup = io_shim::read(&format!("/proc/{}/smaps_rollup", name));
-        let anon = sum_smaps_field(&rollup, "Anonymous:").unwrap_or(0);
-        let pss = sum_smaps_field(&rollup, "Pss:").unwrap_or(0);
-        if anon > 0 {
-            totals[slot] += anon;
-        }
-        if pss > 0 {
-            psss[slot] += pss;
-        }
-        procs[slot] += 1;
-    }
-
-    let mut stats: Vec<ProcMemStat> = Vec::new();
-    for (slot, uid) in uids.iter().enumerate() {
-        if procs[slot] == 0 {
+        if !uids.contains(&uid) {
             continue;
         }
-        stats.push(ProcMemStat {
-            pid: *uid,
-            uid: *uid,
-            comm: "uid".to_string(),
-            anon: totals[slot] as i32,
-            pss: psss[slot] as i32,
-            ..Default::default()
-        });
+        if let Some(st) = read_proc_mem_stat(pid, Some(&status)) {
+            stats.push(st);
+        }
     }
-    stat_ret(1, stats)
+    stat_ret(0, stats)
 }
 
 /// The first value on a `Uid:` line — real uid, which is the one memcg
@@ -238,6 +260,136 @@ fn parse_status_int(status: &str, prefix: &str) -> Option<i32> {
     None
 }
 
+/// Valid CPU frequency policy IDs on Samsung Galaxy A52s 5G (SM7325):
+///   * policy0: cpus 0-3 (300000..1804800 kHz)
+///   * policy4: cpus 4-6 (691200..2400000 kHz)
+///   * policy7: cpu  7   (806400..2400000 kHz)
+pub const A52S_CPU_POLICIES: &[i32] = &[0, 4, 7];
+
+/// Validate and apply a CPU frequency governor on A52s SM7325 policies.
+///
+/// Verified against ColorOS 17 donor `Performance::setFreqGoverner` (0x27b30..0x27dfc):
+///   * empty `policies` -> returns `0`
+///   * negative policy entries are skipped
+///   * invalid/non-SM7325 policy -> returns `-ENOENT` (`-2`)
+///   * empty/whitespace/unsupported governor -> returns `-EINVAL` (`-22`)
+///   * sysfs open/write failure -> returns `-errno`
+///   * all writes succeed -> returns `0`
+pub fn set_freq_governor(gov: &str, policies: &[i32]) -> i32 {
+    const ERR_NOENT: i32 = -2;
+    const ERR_INVAL: i32 = -22;
+
+    if policies.is_empty() {
+        return 0;
+    }
+    let gov = gov.trim();
+    if gov.is_empty() || gov.contains(char::is_whitespace) {
+        return ERR_INVAL;
+    }
+    for &policy in policies {
+        if policy < 0 {
+            continue;
+        }
+        if !A52S_CPU_POLICIES.contains(&policy) {
+            return ERR_NOENT;
+        }
+        let avail_path = format!(
+            "/sys/devices/system/cpu/cpufreq/policy{}/scaling_available_governors",
+            policy
+        );
+        let avail = io_shim::read(&avail_path);
+        if avail.is_empty() {
+            return ERR_NOENT;
+        }
+        if !avail.split_whitespace().any(|tok| tok == gov) {
+            return ERR_INVAL;
+        }
+        let gov_path = format!(
+            "/sys/devices/system/cpu/cpufreq/policy{}/scaling_governor",
+            policy
+        );
+        if let Err(rc) = io_shim::write_errno(&gov_path, gov) {
+            return rc;
+        }
+    }
+    0
+}
+
+fn resolve_userdata_f2fs_dev() -> Option<String> {
+    std::fs::read_link(io_shim::resolve(std::path::Path::new(
+        "/dev/block/by-name/userdata",
+    )))
+    .ok()
+    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+    .filter(|s| !s.is_empty())
+}
+
+/// Read F2FS storage feature stats dynamically from the active userdata block
+/// device (`/dev/block/by-name/userdata` -> `/sys/fs/f2fs/<dev>/{sec_fs_stat,features}`).
+pub fn read_storage_feature() -> String {
+    let read_dev = |dev: &str| -> Option<String> {
+        let stat = io_shim::read(&format!("/sys/fs/f2fs/{}/sec_fs_stat", dev));
+        if !stat.is_empty() {
+            return Some(stat);
+        }
+        let feat = io_shim::read(&format!("/sys/fs/f2fs/{}/features", dev));
+        if !feat.is_empty() {
+            return Some(feat);
+        }
+        None
+    };
+
+    if let Some(dev) = resolve_userdata_f2fs_dev() {
+        if let Some(out) = read_dev(&dev) {
+            return out;
+        }
+    }
+    for dev in io_shim::list_dir("/sys/fs/f2fs").lines() {
+        if dev.is_empty() || dev.starts_with("loop") {
+            continue;
+        }
+        if let Some(out) = read_dev(dev) {
+            return out;
+        }
+    }
+    String::new()
+}
+
+/// Read `moved_blocks_foreground + moved_blocks_background` from the active
+/// F2FS userdata sysfs directory (`/sys/fs/f2fs/<dev>/`), matching the ColorOS
+/// 17 donor `Performance::getF2fsMovedBlks` decimal string output.
+pub fn f2fs_moved_blocks() -> String {
+    let read_pair = |dev: &str| -> Option<i64> {
+        let fg = io_shim::read(&format!("/sys/fs/f2fs/{}/moved_blocks_foreground", dev));
+        let bg = io_shim::read(&format!("/sys/fs/f2fs/{}/moved_blocks_background", dev));
+        if fg.is_empty() && bg.is_empty() {
+            return None;
+        }
+        let fg_v = nodeconv::parse_leading_int(&fg).max(0) as i64;
+        let bg_v = nodeconv::parse_leading_int(&bg).max(0) as i64;
+        Some(fg_v.saturating_add(bg_v))
+    };
+
+    if let Some(dev) = resolve_userdata_f2fs_dev() {
+        if let Some(total) = read_pair(&dev) {
+            return total.to_string();
+        }
+    }
+
+    // Fallback: scan /sys/fs/f2fs/ for the partition with the largest moved count
+    // (userdata is the largest writable F2FS partition on A52s).
+    let mut best: Option<i64> = None;
+    for dev in io_shim::list_dir("/sys/fs/f2fs").lines() {
+        if dev.is_empty() || dev.starts_with("loop") {
+            continue;
+        }
+        if let Some(total) = read_pair(dev) {
+            best = Some(best.map_or(total, |prev| prev.max(total)));
+        }
+    }
+    best.map(|v| v.to_string()).unwrap_or_default()
+}
+
 /// Run a plan that is not a plain candidate walk.
 ///
 /// Returns `None` for plans that the generic executor in hal.rs handles, so a
@@ -246,18 +398,14 @@ fn parse_status_int(status: &str, prefix: &str) -> Option<i32> {
 pub fn run_special(plan: &Plan) -> Option<SpecialResult> {
     match plan.method {
         "getKernelVersion" => Some(SpecialResult::Int(nodeconv::kernel_version(plan.nodes))),
-        "isJankTaskTrackEnable" => {
-            // The MTK node holds "enable=1", so the value has to be scanned
-            // for rather than parsed from the front.
-            Some(SpecialResult::Bool(
-                nodeconv::read_int_scan_first(plan.nodes) != 0,
-            ))
-        }
-        "getF2fsMovedBlks" => Some(SpecialResult::String(nodeconv::read_dir_first(plan.nodes))),
+        "isJankTaskTrackEnable" => Some(SpecialResult::Bool(
+            nodeconv::read_int_scan_first(plan.nodes) != 0,
+        )),
+        "getF2fsMovedBlks" => Some(SpecialResult::String(f2fs_moved_blocks())),
+        "readStorageFeature" => Some(SpecialResult::String(read_storage_feature())),
         "readOsvelteVersion" => {
-            // Athena's memory releaser branches on major/minor to decide which
-            // release path it can take; 1.0 is the value the stock service
-            // reports on a kernel with no osvelte node.
+            // ColorOS 17 donor returns status=0 on success, 1 on missing /dev/osvelte;
+            // Athena's memory releaser branches on major/minor (1.0 fallback).
             Some(SpecialResult::Osvelte(osvelte_version(0, 1, 0)))
         }
         _ => None,
@@ -280,6 +428,8 @@ mod tests {
 Rss:                 120 kB
 Pss:                 100 kB
 Pss_Anon:             80 kB
+Pss_File:             14 kB
+Pss_Shmem:             6 kB
 Shared_Clean:         10 kB
 Shared_Dirty:          5 kB
 Private_Clean:        20 kB
@@ -296,6 +446,8 @@ ShmemPmdMapped:        4 kB
         // "Pss_Anon:" starts with "Pss:"? No — it starts with "Pss_". A naive
         // prefix test on "Pss" would double count; the key includes the colon.
         assert_eq!(sum_smaps_field(ROLLUP, "Pss:"), Some(100));
+        assert_eq!(sum_smaps_field(ROLLUP, "Pss_File:"), Some(14));
+        assert_eq!(sum_smaps_field(ROLLUP, "Pss_Shmem:"), Some(6));
         assert_eq!(sum_smaps_field(ROLLUP, "Rss:"), Some(120));
         assert_eq!(sum_smaps_field(ROLLUP, "Anonymous:"), Some(80));
         assert_eq!(sum_smaps_field(ROLLUP, "FilePmdMapped:"), Some(24));
@@ -314,16 +466,18 @@ ShmemPmdMapped:        4 kB
 
     #[test]
     fn stat_from_smaps_maps_every_field() {
-        let stat = stat_from_smaps(99, "app".into(), 5, 1000, 1, ROLLUP);
-        assert_eq!(stat.oom_score_adj, 5);
+        let stat = stat_from_smaps(99, "app".into(), (-1000i16) as u16, 1000, 1, 4096, 12, ROLLUP);
+        assert_eq!(stat.oom_score_adj as i16, -1000);
+        assert_eq!(stat.nr_fds, 12);
+        assert_eq!(stat.vss, 4096);
         assert_eq!(stat.uid, 1000);
         assert_eq!(stat.ppid, 1);
         assert_eq!(stat.pss, 100);
         assert_eq!(stat.swap, 16);
         assert_eq!(stat.swap_rss, 8);
         assert_eq!(stat.anon, 80);
-        assert_eq!(stat.file, 24);
-        assert_eq!(stat.shmem, 4);
+        assert_eq!(stat.file, 14);
+        assert_eq!(stat.shmem, 6);
     }
 
     #[test]
@@ -342,21 +496,44 @@ ShmemPmdMapped:        4 kB
         let _g = io_shim::test_lock();
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test_tmp/perf_core_pids");
         let _ = std::fs::remove_dir_all(root);
-        std::fs::create_dir_all(format!("{}/proc/4242", root)).unwrap();
+        std::fs::create_dir_all(format!("{}/proc/4242/fd", root)).unwrap();
         io_shim::set_test_root(root);
         std::fs::write(format!("{}/proc/4242/smaps_rollup", root), ROLLUP).unwrap();
         std::fs::write(format!("{}/proc/4242/comm", root), "stress-ng\n").unwrap();
         std::fs::write(format!("{}/proc/4242/oom_score_adj", root), "-600\n").unwrap();
-        std::fs::write(format!("{}/proc/4242/status", root), "Uid:\t1000\nPPid:\t1\n").unwrap();
+        std::fs::write(
+            format!("{}/proc/4242/status", root),
+            "Uid:\t1000\nPPid:\t1\nVmSize:\t123456 kB\n",
+        )
+        .unwrap();
+        std::fs::write(format!("{}/proc/4242/fd/0", root), "").unwrap();
+        std::fs::write(format!("{}/proc/4242/fd/1", root), "").unwrap();
+
         let ret = read_memory_by_pids(&[4242]);
-        assert_eq!(ret.status, 1);
+        assert_eq!(ret.status, 0, "donor status 0 means success");
         assert_eq!(ret.arr_ms.len(), 1);
         assert_eq!(ret.arr_ms[0].pid, 4242);
         assert_eq!(ret.arr_ms[0].comm, "stress-ng");
-        assert_eq!(ret.arr_ms[0].oom_score_adj, 0);
+        assert_eq!(ret.arr_ms[0].oom_score_adj as i16, -600);
         assert_eq!(ret.arr_ms[0].uid, 1000);
         assert_eq!(ret.arr_ms[0].ppid, 1);
+        assert_eq!(ret.arr_ms[0].vss, 123456);
+        assert_eq!(ret.arr_ms[0].nr_fds, 2);
         assert_eq!(ret.arr_ms[0].pss, 100);
+        assert_eq!(ret.arr_ms[0].file, 14);
+        assert_eq!(ret.arr_ms[0].shmem, 6);
+
+        // Empty pids list enumerates all /proc/<pid> entries (donor 0x252b8)
+        let all = read_memory_by_pids(&[]);
+        assert_eq!(all.status, 0);
+        assert_eq!(all.arr_ms.len(), 1);
+        assert_eq!(all.arr_ms[0].pid, 4242);
+
+        // Non-positive pids are skipped safely
+        let bad = read_memory_by_pids(&[-1, 0]);
+        assert_eq!(bad.status, 0);
+        assert!(bad.arr_ms.is_empty());
+
         io_shim::clear_test_root();
         let _ = std::fs::remove_dir_all(root);
     }
@@ -369,6 +546,7 @@ ShmemPmdMapped:        4 kB
         std::fs::create_dir_all(format!("{}/proc", root)).unwrap();
         io_shim::set_test_root(root);
         let ret = read_memory_by_pids(&[1]);
+        assert_eq!(ret.status, 0);
         assert!(ret.arr_ms.is_empty());
         io_shim::clear_test_root();
         let _ = std::fs::remove_dir_all(root);
@@ -384,6 +562,7 @@ ShmemPmdMapped:        4 kB
         // size resident shared text lib data dt — 1000 pages vss, 10 shared
         std::fs::write(format!("{}/proc/777/statm", root), "1000 100 10 5 0 20 0\n").unwrap();
         let ret = read_memory_by_pids(&[777]);
+        assert_eq!(ret.status, 0);
         assert_eq!(ret.arr_ms.len(), 1);
         let page_kib = io_shim::page_kib();
         assert_eq!(ret.arr_ms[0].vss, (1000 * page_kib) as i32);
@@ -394,7 +573,7 @@ ShmemPmdMapped:        4 kB
     }
 
     #[test]
-    fn read_memory_by_uids_groups_processes_by_uid() {
+    fn read_memory_by_uids_returns_per_process_records_matching_uids() {
         let _g = io_shim::test_lock();
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test_tmp/perf_core_uids");
         let _ = std::fs::remove_dir_all(root);
@@ -404,19 +583,22 @@ ShmemPmdMapped:        4 kB
         io_shim::set_test_root(root);
         std::fs::write(
             format!("{}/proc/100/status", root),
-            "Name:\ta\nUid:\t10123\t10123\t10123\t10123\n",
+            "Name:\ta\nUid:\t10123\t10123\t10123\t10123\nPPid:\t1\n",
         )
         .unwrap();
+        std::fs::write(format!("{}/proc/100/comm", root), "proc_a\n").unwrap();
         std::fs::write(
             format!("{}/proc/101/status", root),
-            "Name:\tb\nUid:\t10123\t10123\t10123\t10123\n",
+            "Name:\tb\nUid:\t10123\t10123\t10123\t10123\nPPid:\t1\n",
         )
         .unwrap();
+        std::fs::write(format!("{}/proc/101/comm", root), "proc_b\n").unwrap();
         std::fs::write(
             format!("{}/proc/200/status", root),
-            "Name:\tc\nUid:\t10999\t10999\t10999\t10999\n",
+            "Name:\tc\nUid:\t10999\t10999\t10999\t10999\nPPid:\t1\n",
         )
         .unwrap();
+        std::fs::write(format!("{}/proc/200/comm", root), "proc_c\n").unwrap();
         std::fs::write(
             format!("{}/proc/100/smaps_rollup", root),
             "Anonymous: 10 kB\nPss: 8 kB\n",
@@ -436,13 +618,18 @@ ShmemPmdMapped:        4 kB
         std::fs::create_dir_all(format!("{}/proc/sys", root)).unwrap();
 
         let ret = read_memory_by_uids(&[10123, 10999, 55555]);
-        assert_eq!(ret.arr_ms.len(), 2, "the absent uid must not produce a record");
-        assert_eq!(ret.arr_ms[0].pid, 10123);
-        assert_eq!(ret.arr_ms[0].comm, "uid");
-        assert_eq!(ret.arr_ms[0].anon, 30);
-        assert_eq!(ret.arr_ms[0].pss, 24);
-        assert_eq!(ret.arr_ms[1].pid, 10999);
-        assert_eq!(ret.arr_ms[1].anon, 40);
+        assert_eq!(ret.status, 0);
+        assert_eq!(ret.arr_ms.len(), 3, "one record per matching process");
+        assert_eq!(ret.arr_ms[0].pid, 100);
+        assert_eq!(ret.arr_ms[0].uid, 10123);
+        assert_eq!(ret.arr_ms[0].comm, "proc_a");
+        assert_eq!(ret.arr_ms[0].anon, 10);
+        assert_eq!(ret.arr_ms[0].pss, 8);
+        assert_eq!(ret.arr_ms[1].pid, 101);
+        assert_eq!(ret.arr_ms[1].uid, 10123);
+        assert_eq!(ret.arr_ms[1].comm, "proc_b");
+        assert_eq!(ret.arr_ms[2].pid, 200);
+        assert_eq!(ret.arr_ms[2].uid, 10999);
 
         io_shim::clear_test_root();
         let _ = std::fs::remove_dir_all(root);
@@ -451,6 +638,99 @@ ShmemPmdMapped:        4 kB
     #[test]
     fn read_memory_by_uids_of_nothing_returns_nothing() {
         let ret = read_memory_by_uids(&[]);
+        assert_eq!(ret.status, 0);
         assert!(ret.arr_ms.is_empty());
+    }
+
+    #[test]
+    fn f2fs_moved_blocks_sums_foreground_and_background_on_a52s() {
+        let _g = io_shim::test_lock();
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test_tmp/perf_core_f2fs");
+        let _ = std::fs::remove_dir_all(root);
+        std::fs::create_dir_all(format!("{}/sys/fs/f2fs/sda34", root)).unwrap();
+        std::fs::create_dir_all(format!("{}/sys/fs/f2fs/loop0", root)).unwrap();
+        io_shim::set_test_root(root);
+
+        std::fs::write(format!("{}/sys/fs/f2fs/sda34/moved_blocks_foreground", root), "120\n").unwrap();
+        std::fs::write(format!("{}/sys/fs/f2fs/sda34/moved_blocks_background", root), "47251\n").unwrap();
+        std::fs::write(format!("{}/sys/fs/f2fs/sda34/sec_fs_stat", root), "\"F_VER\":\"3\"\n").unwrap();
+        std::fs::write(format!("{}/sys/fs/f2fs/loop0/moved_blocks_background", root), "999999\n").unwrap();
+
+        assert_eq!(f2fs_moved_blocks(), "47371");
+        assert_eq!(read_storage_feature(), "\"F_VER\":\"3\"\n");
+
+        io_shim::clear_test_root();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn set_freq_governor_validates_a52s_policies_and_available_governors() {
+        let _g = io_shim::test_lock();
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test_tmp/perf_core_gov");
+        let _ = std::fs::remove_dir_all(root);
+        for p in [0, 4, 6, 7] {
+            let dir = format!("{}/sys/devices/system/cpu/cpufreq/policy{}", root, p);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                format!("{}/scaling_available_governors", dir),
+                "conservative powersave performance schedutil \n",
+            )
+            .unwrap();
+            std::fs::write(format!("{}/scaling_governor", dir), "schedutil").unwrap();
+        }
+        io_shim::set_test_root(root);
+
+        // Empty list returns 0; negative entries skipped; valid SM7325 policies succeed
+        assert_eq!(set_freq_governor("performance", &[]), 0);
+        assert_eq!(set_freq_governor("performance", &[-1, 0, 7]), 0);
+        assert_eq!(
+            std::fs::read_to_string(format!(
+                "{}/sys/devices/system/cpu/cpufreq/policy0/scaling_governor",
+                root
+            ))
+            .unwrap(),
+            "performance"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!(
+                "{}/sys/devices/system/cpu/cpufreq/policy7/scaling_governor",
+                root
+            ))
+            .unwrap(),
+            "performance"
+        );
+        // Non-SM7325 policy (6) must return -ENOENT (-2) and NOT be modified
+        assert_eq!(set_freq_governor("performance", &[6]), -2);
+        assert_eq!(
+            std::fs::read_to_string(format!(
+                "{}/sys/devices/system/cpu/cpufreq/policy4/scaling_governor",
+                root
+            ))
+            .unwrap(),
+            "schedutil"
+        );
+        assert_eq!(
+            std::fs::read_to_string(format!(
+                "{}/sys/devices/system/cpu/cpufreq/policy6/scaling_governor",
+                root
+            ))
+            .unwrap(),
+            "schedutil"
+        );
+
+        // Unsupported governor must return -EINVAL (-22) and NOT touch policy0
+        assert_eq!(set_freq_governor("walt_sd8elite", &[0, 4, 7]), -22);
+        assert_eq!(set_freq_governor("", &[0]), -22);
+        assert_eq!(
+            std::fs::read_to_string(format!(
+                "{}/sys/devices/system/cpu/cpufreq/policy0/scaling_governor",
+                root
+            ))
+            .unwrap(),
+            "performance"
+        );
+
+        io_shim::clear_test_root();
+        let _ = std::fs::remove_dir_all(root);
     }
 }

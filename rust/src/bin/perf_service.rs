@@ -65,6 +65,10 @@ fn main() {
         log(LOG_LEVEL_ERROR, LOG_TAG, "AIBinder_new failed");
         std::process::exit(1);
     }
+    // SAFETY: binder is a newly created local AIBinder. @VintfStability HALs
+    // MUST mark VINTF stability before addService (verified in donor
+    // BnPerformance::createBinder -> AIBinder_markVintfStability).
+    unsafe { AIBinder_markVintfStability(binder) };
 
     let name = match std::env::var("OPLUS_PERF_INSTANCE") {
         Ok(suffix) if !suffix.is_empty() => format!("{}/{}", DESCRIPTOR, suffix),

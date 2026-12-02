@@ -175,4 +175,12 @@ public:
     ::ndk::ScopedAStatus getClmMuxSwitch(std::string* _aidl_return) override;
     ::ndk::ScopedAStatus setClmThreshold(const std::string& in_arg0, int32_t in_arg1) override;
     ::ndk::ScopedAStatus setClmMuxSwitch(const std::string& in_arg0) override;
+    // V2-V4 appended methods (codes 170..174)
+    ::ndk::ScopedAStatus setWakeSeedThread(const std::string& in_handle, bool in_arg1, bool in_arg2, int32_t* _aidl_return) override;
+    ::ndk::ScopedAStatus getWakeThreadsAffinityOrdered(const std::string& in_handle, int32_t in_size, ::aidl::vendor::oplus::hardware::performance::TaskWakeInfo* _aidl_return) override;
+    ::ndk::ScopedAStatus setExtSchedProp(const std::string& in_first, const std::string& in_second) override;
+    ::ndk::ScopedAStatus readMMParameters(::aidl::vendor::oplus::hardware::performance::MmWatermarkScale in_scale, std::string* _aidl_return) override;
+    ::ndk::ScopedAStatus writeMMParameters(::aidl::vendor::oplus::hardware::performance::MmWatermarkScale in_scale, const std::string& in_value, int32_t* _aidl_return) override;
+    // V5 appended method (code 175) — ColorOS 17
+    ::ndk::ScopedAStatus writeHoraeQmi(const std::string& in_value, int32_t* _aidl_return) override;
 };

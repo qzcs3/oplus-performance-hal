@@ -37,11 +37,16 @@ pub const CODE_GET_WAKE_THREADS_AFFINITY_ORDERED: u32 = 171;
 pub const CODE_SET_EXT_SCHED_PROP: u32 = 172;
 pub const CODE_READ_MM_PARAMETERS: u32 = 173;
 pub const CODE_WRITE_MM_PARAMETERS: u32 = 174;
+pub const CODE_WRITE_HORAE_QMI: u32 = 175;
 
-/// True only for the appended v4 surface. A v1 profile must reject these with
-/// unknown-transaction, never answer them with a success stub.
+/// True only for the appended v4 surface (codes 170-174).
 pub fn is_v4_code(code: u32) -> bool {
     (CODE_SET_WAKE_SEED_THREAD..=CODE_WRITE_MM_PARAMETERS).contains(&code)
+}
+
+/// True only for the appended v5 surface (code 175: writeHoraeQmi).
+pub fn is_v5_code(code: u32) -> bool {
+    code == CODE_WRITE_HORAE_QMI
 }
 
 // --- argument types ---------------------------------------------------------
@@ -255,7 +260,14 @@ pub fn encode_write_mm_parameters(scale: MmWatermarkScale, value: &str) -> Vec<u
     p.bytes
 }
 
-/// Generic request encoder. Returns None for codes outside 170-174, so the
+/// 175 (V5): `writeHoraeQmi(String) -> int`.
+pub fn encode_write_horae_qmi(value: &str) -> Vec<u8> {
+    let mut p = Parcel::new();
+    p.write_string(value);
+    p.bytes
+}
+
+/// Generic request encoder. Returns None for codes outside 170-175, so the
 /// v1 dispatcher is never accidentally rerouted through this module.
 pub fn encode_request(code: u32, args: &V4Args) -> Option<Vec<u8>> {
     match (code, args) {
@@ -274,6 +286,9 @@ pub fn encode_request(code: u32, args: &V4Args) -> Option<Vec<u8>> {
         }
         (CODE_WRITE_MM_PARAMETERS, V4Args::ScaleValue { scale, value }) => {
             Some(encode_write_mm_parameters(*scale, value))
+        }
+        (CODE_WRITE_HORAE_QMI, V4Args::HoraeQmi(value)) => {
+            Some(encode_write_horae_qmi(value))
         }
         _ => None,
     }
@@ -300,6 +315,7 @@ pub enum V4Args<'a> {
         scale: MmWatermarkScale,
         value: &'a str,
     },
+    HoraeQmi(&'a str),
 }
 
 // --- reply decoders (bytes after the AIDL status header) --------------------
@@ -396,7 +412,13 @@ mod tests {
         assert!(is_v4_code(170));
         assert!(is_v4_code(174));
         assert!(!is_v4_code(175));
+        assert!(is_v5_code(175));
+        assert!(!is_v5_code(174));
+        assert!(!is_v5_code(176));
         assert!(encode_request(128, &V4Args::Scale(MmWatermarkScale(0))).is_none());
+        let b = encode_request(CODE_WRITE_HORAE_QMI, &V4Args::HoraeQmi("qmi")).unwrap();
+        let mut p = Parcel::from_bytes(&b);
+        assert_eq!(p.read_string().unwrap(), "qmi");
     }
 
     #[test]

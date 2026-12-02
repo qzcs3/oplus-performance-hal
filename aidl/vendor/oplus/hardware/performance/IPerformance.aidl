@@ -1,7 +1,7 @@
-// Reconstructed from vendor-oplus-hardware-performance-V1-service
-// (SHA-256 verified) + vendor.oplus.hardware.performance-V1-ndk_platform.so.
-// Method order is the exact AIDL transaction-code order (1..169) extracted
-// from BpPerformance::* transact() calls in the NDK backend. Do NOT reorder:
+// Verified against ColorOS 17 donor vendor.oplus.hardware.performance-V5-ndk.so
+// (hash ae5dbae1f1d35dcb2c795c46ea9d9950f813e739) + vendor-oplus-hardware-performance-V1-service.
+// Method order is the exact AIDL transaction-code order (1..175) extracted
+// from BpPerformance::* transact() calls in the V5 NDK backend. Do NOT reorder:
 // AIDL assigns transaction codes by declaration order, so reordering breaks
 // wire compatibility with the shipped HAL and any prebuilt client.
 package vendor.oplus.hardware.performance;
@@ -10,6 +10,8 @@ import vendor.oplus.hardware.performance.ProcReqHal;
 import vendor.oplus.hardware.performance.ProcMemStat;
 import vendor.oplus.hardware.performance.ProcMemStatRet;
 import vendor.oplus.hardware.performance.OsvelteVersionRet;
+import vendor.oplus.hardware.performance.TaskWakeInfo;
+import vendor.oplus.hardware.performance.MmWatermarkScale;
 
 @VintfStability
 interface IPerformance {
@@ -182,4 +184,12 @@ interface IPerformance {
     String getClmMuxSwitch();
     void setClmThreshold(in String arg0, in int arg1);
     void setClmMuxSwitch(in String arg0);
+    // V2-V4 appended methods (codes 170..174)
+    int setWakeSeedThread(in String handle, in boolean arg1, in boolean arg2);
+    TaskWakeInfo getWakeThreadsAffinityOrdered(in String handle, in int size);
+    void setExtSchedProp(in String first, in String second);
+    String readMMParameters(in MmWatermarkScale scale);
+    int writeMMParameters(in MmWatermarkScale scale, in String value);
+    // V5 appended method (code 175) — ColorOS 17
+    int writeHoraeQmi(in String value);
 }

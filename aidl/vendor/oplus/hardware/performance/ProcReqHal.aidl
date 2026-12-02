@@ -1,15 +1,11 @@
-// Reconstructed parcelable. Field TYPES and ORDER match the shipped
-// vendor.oplus.hardware.performance-V1-ndk_platform.so serializer exactly
-// (ProcReqHal::readFromParcel: readInt32, readString, readParcelableArray).
-// Field NAMES are unrecoverable from the stripped binary and do not affect the
-// AIDL wire format (only type + order do).
+// Verified against ColorOS 17 vendor.oplus.hardware.performance-V5-ndk.so
+// (ProcReqHal::writeToParcel: String, ProcReqItemHal[]).
 package vendor.oplus.hardware.performance;
 
-import vendor.oplus.hardware.performance.ProcMemStat;
+import vendor.oplus.hardware.performance.ProcReqItemHal;
 
 @VintfStability
 parcelable ProcReqHal {
-    int reqId;
-    String target;
-    ProcMemStat[] stats;
+    String proc;
+    ProcReqItemHal[] items;
 }

@@ -95,13 +95,36 @@ pub fn read(path: &str) -> String {
     }
 }
 
+/// Write a node, returning 0 on success or `-errno` on failure.
+pub fn write_errno(path: &str, value: &str) -> Result<(), i32> {
+    let full = resolve(Path::new(path));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(&full)
+        .map_err(|e| -e.raw_os_error().unwrap_or(2))?;
+    file.write_all(value.as_bytes())
+        .map_err(|e| -e.raw_os_error().unwrap_or(1))
+}
+
 /// Write a node. Returns whether the write was accepted.
 pub fn write(path: &str, value: &str) -> bool {
+    write_errno(path, value).is_ok()
+}
+
+/// Count non-dot entries inside a directory (used for `/proc/<pid>/fd`).
+pub fn count_dir_entries(path: &str) -> i32 {
     let full = resolve(Path::new(path));
-    match fs::OpenOptions::new().write(true).open(&full) {
-        Ok(mut file) => file.write_all(value.as_bytes()).is_ok(),
-        Err(_) => false,
+    let Ok(entries) = fs::read_dir(&full) else {
+        return 0;
+    };
+    let mut count = 0i32;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with('.') {
+            count = count.saturating_add(1);
+        }
     }
+    count
 }
 
 pub fn exists(path: &str) -> bool {
@@ -162,7 +185,10 @@ fn sysconf_page_size() -> Option<u64> {
     extern "C" {
         fn sysconf(name: i32) -> i64;
     }
+    #[cfg(target_os = "android")]
     const SC_PAGESIZE: i32 = 39;
+    #[cfg(not(target_os = "android"))]
+    const SC_PAGESIZE: i32 = 30;
     // SAFETY: sysconf with a constant, side-effect-free query.
     let v = unsafe { sysconf(SC_PAGESIZE) };
     if v > 0 {

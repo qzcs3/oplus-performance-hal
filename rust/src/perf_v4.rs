@@ -1,27 +1,29 @@
-// v4 appended transactions (codes 170-174) for the OPlus Performance HAL.
+// Appended V2-V5 transactions (codes 170-175) for the OPlus Performance HAL.
 //
-// Ground truth for these five methods comes from the OS16 donor service and
-// its framework client, because the v1 AIDL in this tree stops at 169:
-//   * signatures/codes: BpPerformance demangled symbols in V4-ndk.so and the
-//     IPerformance$Stub$Proxy transaction codes (0xaa/0xab/0xac) in the
-//     framework smali;
-//   * parcelable field order: vendor.oplus.hardware.performance.TaskWakeInfo
-//     and ThreadInfo writeToParcel in the same framework;
-//   * node paths and side effects: llvm-objdump xrefs in the donor
-//     `vendor-oplus-hardware-performance-V1-service` (see
-//     port_audit/findings/perf_aidl_re.md and perf_implementation.md).
+// Ground truth verified via ghidra-cli against the ColorOS 17 donor
+// `vendor-oplus-hardware-performance-V1-service` and
+// `vendor.oplus.hardware.performance-V5-ndk.so` (hash ae5dbae1...):
+//   * 170: setWakeSeedThread(String, bool, bool) -> int
+//   * 171: getWakeThreadsAffinityOrdered(String, int) -> TaskWakeInfo
+//   * 172: setExtSchedProp(String, String) -> void (always STATUS_OK even if node absent)
+//   * 173: readMMParameters(MmWatermarkScale) -> String ("-ERROR" if scale != 0 or read fails)
+//   * 174: writeMMParameters(MmWatermarkScale, String) -> int (-22 if scale != 0 or value invalid)
+//   * 175: writeHoraeQmi(String) -> int (writes /proc/horae_qmi; -2 if open fails)
 //
-// The code here is std-only and host-testable: no binder and no file I/O in
-// the pure helpers. The HAL calls the node-writing functions and serialises
-// the returned structs through the existing AParcel helpers in wire.rs.
+// All file I/O routes through `crate::io_shim::resolve` so every method is
+// host-testable against a fake fixture root.
 
 use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use crate::io_shim;
 
 pub const NODE_RT_INFO: &str = "/proc/waker_identify/rt_info";
 pub const NODE_WAKER_INFO: &str = "/proc/waker_identify/waker_info";
 pub const NODE_SCHED_PROP: &str = "/proc/oplus_scheduler/sched_assist/sched_prop";
 pub const NODE_WATERMARK: &str = "/proc/sys/vm/watermark_scale_factor";
-pub const NODE_HIGH_WATER: &str = "/high_watermark_ratio";
+pub const NODE_HORAE_QMI: &str = "/proc/horae_qmi";
 
 /// TaskWakeInfo.ret: 1 on a successful query, -1 when the node has no data.
 pub const WAKE_RET_OK: i32 = 1;
@@ -30,7 +32,17 @@ pub const WAKE_RET_ERR: i32 = -1;
 /// -EINVAL, the donor's answer for an unsupported MmWatermarkScale / value.
 pub const MM_EINVAL: i32 = -22;
 
-/// One ThreadInfo record. Field order is the framework's writeToParcel order:
+/// ColorOS 17 donor sentinel for readMMParameters when scale != 0 or read fails.
+pub const MM_READ_ERROR: &str = "-ERROR";
+
+/// Valid Linux kernel range for /proc/sys/vm/watermark_scale_factor (mm/page_alloc.c).
+pub const MM_WATERMARK_MIN: i32 = 1;
+pub const MM_WATERMARK_MAX: i32 = 1000;
+
+/// ColorOS 17 donor sentinel for writeHoraeQmi when open(/proc/horae_qmi) fails (-ENOENT).
+pub const HORAE_OPEN_ERR: i32 = -2;
+
+/// One ThreadInfo record. Field order is the V5 writeToParcel order:
 /// pid, tid, SourcePid, utils, nice, WakeCnt, totalWakeCnt.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThreadInfo {
@@ -66,9 +78,8 @@ pub fn atoi(field: &str) -> i32 {
     (n.min(i32::MAX as i64) as i32).wrapping_mul(sign)
 }
 
-/// setWakeSeedThread builds `handle;arg2;arg1` (the two booleans are written
-/// in that order by the donor: the second parameter selects the first ";0"/";1"
-/// suffix, the first parameter the second one).
+/// setWakeSeedThread builds `handle;arg2;arg1` (verified in donor decompile:
+/// the second boolean selects the first ";0"/";1", the first boolean the second).
 pub fn wake_seed_message(handle: &str, arg1: bool, arg2: bool) -> String {
     format!(
         "{};{};{}",
@@ -84,11 +95,11 @@ pub fn sched_prop_message(first: &str, second: &str) -> String {
 }
 
 /// Parse the lines of /proc/waker_identify/waker_info into a TaskWakeInfo.
-/// Each line is seven ';'-separated ints; `limit` caps the record count.
-/// The donor initialises ret to -1, sets it to 1 on a non-NULL node, and caps
-/// the vector at the caller's `size` argument.
 pub fn parse_wake_threads(text: &str, limit: i32) -> TaskWakeInfo {
-    let err = TaskWakeInfo { ret: WAKE_RET_ERR, list: Vec::new() };
+    let err = TaskWakeInfo {
+        ret: WAKE_RET_ERR,
+        list: Vec::new(),
+    };
     if limit < 0 {
         return err;
     }
@@ -97,7 +108,10 @@ pub fn parse_wake_threads(text: &str, limit: i32) -> TaskWakeInfo {
         return err;
     }
     if limit == 0 {
-        return TaskWakeInfo { ret: WAKE_RET_OK, list: Vec::new() };
+        return TaskWakeInfo {
+            ret: WAKE_RET_OK,
+            list: Vec::new(),
+        };
     }
     let mut list = Vec::new();
     for line in trimmed.lines() {
@@ -108,9 +122,6 @@ pub fn parse_wake_threads(text: &str, limit: i32) -> TaskWakeInfo {
         list.push(ThreadInfo {
             pid: atoi(f[0]),
             tid: atoi(f[1]),
-            // Donor struct offsets: +8 SourcePid, +12 utils, +16 nice,
-            // +20 totalWakeCnt, +24 WakeCnt; the framework writes them in
-            // the declaration order used here.
             source_pid: atoi(f[4]),
             utils: atoi(f[3]),
             nice: atoi(f[5]),
@@ -121,26 +132,42 @@ pub fn parse_wake_threads(text: &str, limit: i32) -> TaskWakeInfo {
             break;
         }
     }
-    TaskWakeInfo { ret: WAKE_RET_OK, list }
+    TaskWakeInfo {
+        ret: WAKE_RET_OK,
+        list,
+    }
 }
 
-/// Argument validation for writeMMParameters. Only scale 0 (watermark) with a
-/// positive integer value is accepted; everything else is -EINVAL.
+/// Argument validation for writeMMParameters. Only scale 0 (watermark_scale_factor)
+/// with a strict integer in the Linux kernel's valid range [1, 1000] (no trailing
+/// garbage like "100abc") is accepted; everything else returns -EINVAL (-22).
 pub fn mm_value_valid(scale: i32, value: &str) -> bool {
-    scale == 0 && atoi(value.trim()) > 0
+    if scale != 0 {
+        return false;
+    }
+    match value.trim().parse::<i32>() {
+        Ok(v) => (MM_WATERMARK_MIN..=MM_WATERMARK_MAX).contains(&v),
+        Err(_) => false,
+    }
 }
 
-fn write_node(path: &str, value: &str) -> Result<(), i32> {
-    fs::write(path, value.as_bytes()).map_err(|e| -e.raw_os_error().unwrap_or(1))
+fn write_node(path: &str, value: &str) -> Result<usize, i32> {
+    let full = io_shim::resolve(Path::new(path));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(&full)
+        .map_err(|e| -e.raw_os_error().unwrap_or(2))?;
+    file.write(value.as_bytes())
+        .map_err(|e| -e.raw_os_error().unwrap_or(1))
 }
 
 fn read_node(path: &str) -> Result<String, i32> {
-    fs::read_to_string(path).map_err(|e| -e.raw_os_error().unwrap_or(1))
+    let full = io_shim::resolve(Path::new(path));
+    fs::read_to_string(&full).map_err(|e| -e.raw_os_error().unwrap_or(2))
 }
 
-/// 170: write the composed seed message to rt_info, then read back the
-/// integer the kernel reports there. Errors from open/write are returned as
-/// negative errno, matching the donor.
+/// 170: write the composed seed message to rt_info, then read back the integer.
+/// On A52s (no /proc/waker_identify/rt_info), returns -ENOENT (-2) matching donor.
 pub fn set_wake_seed_thread(handle: &str, arg1: bool, arg2: bool) -> i32 {
     let message = wake_seed_message(handle, arg1, arg2);
     if let Err(rc) = write_node(NODE_RT_INFO, &message) {
@@ -153,42 +180,74 @@ pub fn set_wake_seed_thread(handle: &str, arg1: bool, arg2: bool) -> i32 {
 }
 
 /// 171: post the handle to waker_info, then parse the kernel's reply.
+/// On A52s (no waker_info), returns TaskWakeInfo { ret: -1, list: [] }.
 pub fn get_wake_threads_affinity_ordered(handle: &str, size: i32) -> TaskWakeInfo {
     if write_node(NODE_WAKER_INFO, handle).is_err() {
-        return TaskWakeInfo { ret: WAKE_RET_ERR, list: Vec::new() };
+        return TaskWakeInfo {
+            ret: WAKE_RET_ERR,
+            list: Vec::new(),
+        };
     }
     match read_node(NODE_WAKER_INFO) {
         Ok(text) => parse_wake_threads(&text, size),
-        Err(_) => TaskWakeInfo { ret: WAKE_RET_ERR, list: Vec::new() },
+        Err(_) => TaskWakeInfo {
+            ret: WAKE_RET_ERR,
+            list: Vec::new(),
+        },
     }
 }
 
-/// 172: void method; the error, if any, is the binder status.
+/// 172: void method; donor logs on open/write failure and always returns AStatus::ok().
 pub fn set_ext_sched_prop(first: &str, second: &str) -> Result<(), i32> {
-    write_node(NODE_SCHED_PROP, &sched_prop_message(first, second))
+    write_node(NODE_SCHED_PROP, &sched_prop_message(first, second)).map(|_| ())
 }
 
-/// 173: diagnostic read of the high watermark ratio. The donor reads
-/// /high_watermark_ratio (falling back to the vm sysctl on kernels without it)
-/// and returns its text verbatim.
-pub fn read_mm_parameters(_scale: i32) -> String {
-    for path in [NODE_HIGH_WATER, NODE_WATERMARK] {
-        if let Ok(text) = read_node(path) {
-            return text.trim_end_matches('\n').to_owned();
-        }
+/// 173: read /proc/sys/vm/watermark_scale_factor when scale == 0.
+/// Matches ColorOS 17 donor: returns "-ERROR" for unsupported scale or read error.
+pub fn read_mm_parameters(scale: i32) -> String {
+    if scale != 0 {
+        return MM_READ_ERROR.to_owned();
     }
-    String::new()
+    match read_node(NODE_WATERMARK) {
+        Ok(text) => {
+            let trimmed = text.trim_end_matches('\n');
+            if trimmed.is_empty() {
+                MM_READ_ERROR.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        Err(_) => MM_READ_ERROR.to_owned(),
+    }
 }
 
-/// 174: write the value to the vm watermark sysctl. 0 on success, -EINVAL for
-/// an unsupported scale/value, -errno when the node cannot be written.
+/// 174: write /proc/sys/vm/watermark_scale_factor when scale == 0 and value in 1..=1000.
+/// Returns 0 on success, -22 (-EINVAL) for invalid scale/value, -errno on I/O failure.
 pub fn write_mm_parameters(scale: i32, value: &str) -> i32 {
     if !mm_value_valid(scale, value) {
         return MM_EINVAL;
     }
-    match write_node(NODE_WATERMARK, value) {
-        Ok(()) => 0,
+    let normalized = atoi(value.trim()).to_string();
+    match write_node(NODE_WATERMARK, &normalized) {
+        Ok(_) => 0,
         Err(rc) => rc,
+    }
+}
+
+/// 175 (V5): write to /proc/horae_qmi.
+/// Matches ColorOS 17 donor `Performance::writeHoraeQmi`:
+///   * open failure -> -2 (-ENOENT)
+///   * write success -> bytes written (>= 0)
+///   * write failure -> -1
+pub fn write_horae_qmi(value: &str) -> i32 {
+    let full = io_shim::resolve(Path::new(NODE_HORAE_QMI));
+    let mut file = match fs::OpenOptions::new().write(true).open(&full) {
+        Ok(f) => f,
+        Err(_) => return HORAE_OPEN_ERR,
+    };
+    match file.write(value.as_bytes()) {
+        Ok(n) => n as i32,
+        Err(_) => -1,
     }
 }
 
@@ -234,7 +293,13 @@ mod tests {
     fn wake_limit_null_and_negative_inputs() {
         let text = "1;2;3;4;5;6;7\n8;9;10;11;12;13;14\n";
         assert_eq!(parse_wake_threads(text, 1).list.len(), 1);
-        assert_eq!(parse_wake_threads(text, 0), TaskWakeInfo { ret: WAKE_RET_OK, list: vec![] });
+        assert_eq!(
+            parse_wake_threads(text, 0),
+            TaskWakeInfo {
+                ret: WAKE_RET_OK,
+                list: vec![]
+            }
+        );
         assert_eq!(parse_wake_threads("NULL", 8).ret, WAKE_RET_ERR);
         assert_eq!(parse_wake_threads(text, -1).ret, WAKE_RET_ERR);
     }
@@ -248,11 +313,67 @@ mod tests {
     }
 
     #[test]
-    fn mm_validation_rejects_unknown_scales_and_values() {
+    fn mm_validation_enforces_scale_and_kernel_bounds() {
+        assert!(mm_value_valid(0, "1"));
+        assert!(mm_value_valid(0, "25"));
         assert!(mm_value_valid(0, "150"));
+        assert!(mm_value_valid(0, "1000"));
+        assert!(!mm_value_valid(0, "1001"));
         assert!(!mm_value_valid(1, "150"));
+        assert!(!mm_value_valid(-1, "150"));
         assert!(!mm_value_valid(0, "0"));
         assert!(!mm_value_valid(0, "-5"));
         assert!(!mm_value_valid(0, "junk"));
+        assert!(!mm_value_valid(0, "100abc"));
+        assert!(!mm_value_valid(0, "50 60"));
+    }
+
+    #[test]
+    fn read_and_write_mm_parameters_match_donor_contract() {
+        let _g = io_shim::test_lock();
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test_tmp/perf_v4_mm");
+        let _ = fs::remove_dir_all(root);
+        fs::create_dir_all(format!("{}/proc/sys/vm", root)).unwrap();
+        io_shim::set_test_root(root);
+
+        // Missing file -> "-ERROR"
+        assert_eq!(read_mm_parameters(0), MM_READ_ERROR);
+        assert_eq!(read_mm_parameters(1), MM_READ_ERROR);
+
+        fs::write(format!("{}/proc/sys/vm/watermark_scale_factor", root), "25\n").unwrap();
+        assert_eq!(read_mm_parameters(0), "25");
+        assert_eq!(read_mm_parameters(1), MM_READ_ERROR);
+
+        assert_eq!(write_mm_parameters(0, "150"), 0);
+        assert_eq!(read_mm_parameters(0), "150");
+        assert_eq!(write_mm_parameters(1, "150"), MM_EINVAL);
+        assert_eq!(write_mm_parameters(0, "2000"), MM_EINVAL);
+        assert_eq!(write_mm_parameters(0, "0"), MM_EINVAL);
+
+        io_shim::clear_test_root();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn write_horae_qmi_returns_enoent_when_absent_and_byte_count_when_present() {
+        let _g = io_shim::test_lock();
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test_tmp/perf_v5_horae");
+        let _ = fs::remove_dir_all(root);
+        fs::create_dir_all(format!("{}/proc", root)).unwrap();
+        io_shim::set_test_root(root);
+
+        // Absent node -> -2 (-ENOENT), matching donor Performance::writeHoraeQmi
+        assert_eq!(write_horae_qmi("thermal 1"), HORAE_OPEN_ERR);
+
+        // Present node -> writes payload and returns byte count
+        fs::write(format!("{}/proc/horae_qmi", root), "").unwrap();
+        assert_eq!(write_horae_qmi("thermal 1"), 9);
+        assert_eq!(
+            fs::read_to_string(format!("{}/proc/horae_qmi", root)).unwrap(),
+            "thermal 1"
+        );
+
+        io_shim::clear_test_root();
+        let _ = fs::remove_dir_all(root);
     }
 }

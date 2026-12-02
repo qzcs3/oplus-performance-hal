@@ -11,10 +11,11 @@ pub mod nodeconv;
 pub mod nodes;
 pub mod parcel;
 pub mod parcelables;
-// v1..v4 interface profile resolver. Host-testable (std only); the binder
+// v1..v5 interface profile resolver. Host-testable (std only); the binder
 // binary also includes it via #[path] in src/bin/perf_service.rs so hal.rs can
-// gate the appended 170-174 transactions on the filesystem-detected profile.
+// gate the appended 170-175 transactions on the filesystem-detected profile.
 pub mod perf_profile;
-// Codes 170-174 (v4 appended transactions): node formats and parsers, kept
+// Codes 170-175 (v4/v5 appended transactions): node formats and parsers, kept
 // std-only here so cargo test --lib covers them; hal.rs calls into this crate.
 pub mod perf_v4;
+pub mod perf_v4_codec;

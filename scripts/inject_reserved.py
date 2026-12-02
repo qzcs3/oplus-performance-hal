@@ -18,11 +18,12 @@ AParcel_writeStatusHeader(OK) followed by AParcel_writeData(out_param).
 import re, sys
 
 src, hashval = sys.argv[1], sys.argv[2]
+ver = int(sys.argv[3]) if len(sys.argv) > 3 else 5
 
 with open(src) as f:
     text = f.read()
 
-if "16777214" in text:
+if "16777214" in text or "INTERFACE_HASH" in text:
     print(f"  {src}: reserved transactions already present")
     sys.exit(0)
 
@@ -41,7 +42,7 @@ inject = f"""    case 16777214 /*getInterfaceHash*/: {{
       break;
     }}
     case 16777215 /*getInterfaceVersion*/: {{
-      int32_t _aidl_return = 1;
+      int32_t _aidl_return = {ver};
       _aidl_ret_status = AParcel_writeStatusHeader(_aidl_out, ::ndk::AStatus::OK());
       if (_aidl_ret_status == STATUS_OK) {{
         _aidl_ret_status = ::ndk::AParcel_writeData(_aidl_out, _aidl_return);

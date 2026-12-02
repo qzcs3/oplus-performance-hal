@@ -1,11 +1,10 @@
-// Reconstructed parcelable. Types + order match the shipped serializer
-// (OsvelteVersionRet::readFromParcel: 4x readInt32). Names inferred.
+// Verified against ColorOS 17 vendor.oplus.hardware.performance-V5-ndk.so
+// (OsvelteVersionRet::writeToParcel: 3x int32: status, major, minor).
 package vendor.oplus.hardware.performance;
 
 @VintfStability
 parcelable OsvelteVersionRet {
-    int version;
+    int status;
     int major;
     int minor;
-    int patch;
 }
