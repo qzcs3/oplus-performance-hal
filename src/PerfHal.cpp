@@ -9,9 +9,7 @@
 //   and ColorOS 17 V5 contract (writeHoraeQmi, readMMParameters "-ERROR",
 //   writeMMParameters 1..=1000, setExtSchedProp always STATUS_OK).
 #include "PerfHal.h"
-#include "debug_log.h"
 
-#include <android/log.h>
 #include <aidl/vendor/oplus/hardware/performance/MmWatermarkScale.h>
 #include <aidl/vendor/oplus/hardware/performance/OsvelteVersionRet.h>
 #include <aidl/vendor/oplus/hardware/performance/ProcMemStat.h>
@@ -67,9 +65,13 @@ std::string read_file(const char* path) {
     if (fd < 0) return {};
     std::string out;
     char buf[4096];
-    ssize_t n;
-    while (out.size() < kMaxRead &&
-           (n = ::read(fd, buf, std::min(sizeof(buf), kMaxRead - out.size()))) > 0) {
+    while (out.size() < kMaxRead) {
+        ssize_t n = ::read(fd, buf, std::min(sizeof(buf), kMaxRead - out.size()));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         out.append(buf, static_cast<size_t>(n));
     }
     ::close(fd);
@@ -79,19 +81,43 @@ std::string read_file(const char* path) {
 bool write_file(const char* path, const char* val) {
     int fd = ::open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    ssize_t r = ::write(fd, val, ::strlen(val));
+    const size_t total = ::strlen(val);
+    size_t written = 0;
+    while (written < total) {
+        ssize_t r = ::write(fd, val + written, total - written);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (r == 0) break;
+        written += static_cast<size_t>(r);
+    }
     ::close(fd);
-    return r >= 0;
+    return written == total;
 }
 
 int write_file_errno(const char* path, const std::string& val, ssize_t* written_out = nullptr) {
     int fd = ::open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) return -errno;
-    ssize_t r = ::write(fd, val.data(), val.size());
-    int saved = (r < 0) ? errno : 0;
+    size_t written = 0;
+    int saved = 0;
+    while (written < val.size()) {
+        ssize_t r = ::write(fd, val.data() + written, val.size() - written);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            saved = errno ? errno : 1;
+            break;
+        }
+        if (r == 0) {
+            saved = EIO;
+            break;
+        }
+        written += static_cast<size_t>(r);
+    }
     ::close(fd);
-    if (r < 0) return -(saved ? saved : 1);
-    if (written_out) *written_out = r;
+    if (saved != 0) return -saved;
+    if (written_out) *written_out = static_cast<ssize_t>(written);
     return 0;
 }
 
@@ -112,15 +138,6 @@ int32_t parse_leading_int(const std::string& text) {
     if (v > INT32_MAX) return INT32_MAX;
     if (v < INT32_MIN) return INT32_MIN;
     return static_cast<int32_t>(v);
-}
-
-int32_t read_int_first(const char* const* cands) {
-    for (int i = 0; cands[i] != nullptr; ++i) {
-        std::string s = read_file(cands[i]);
-        if (s.empty()) continue;
-        return parse_leading_int(s);
-    }
-    return 0;
 }
 
 int32_t read_int_scan_first(const char* const* cands) {
@@ -494,11 +511,10 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::addTaskTrackPid(int32_t in_arg0, int32_t in_arg1, bool in_arg2, int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/task_track", nullptr};
     (void)in_arg0;
     (void)in_arg1;
     (void)in_arg2;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -527,91 +543,79 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::disableDamonReclaim(int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/module/damon_reclaim/parameters/enabled", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::disableKmallocDebug(int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/kmalloc_debug_enable", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::disableMultiThreadOptimize(int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/sys/kernel/cpu_multi_thread", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::disableProcessReclaim(int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/process_reclaim_enable", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::disableTaskCpustats(int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_cpustats/task_cpustats_enable", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::disableTaskPlacementDecision(int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_sched_info/task_sched_info_enable", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::disableVmallocDebug(int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/vmalloc_debug_enable", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::enableDamonReclaim(int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/module/damon_reclaim/parameters/enabled", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::enableKmallocDebug(int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/kmalloc_debug_enable", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::enableMultiThreadOptimize(int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/sys/kernel/cpu_multi_thread", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::enableProcessReclaim(int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/process_reclaim_enable", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::enableTaskCpustats(int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_cpustats/task_cpustats_enable", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::enableTaskPlacementDecision(int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_sched_info/task_sched_info_enable", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::enableVmallocDebug(int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/vmalloc_debug_enable", nullptr};
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::existMemMonitor(int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/memory_monitor", "/proc/oplus_mem/memory_monitor", "/proc/meminfo", nullptr};
+    // Only report true if an actual OPlus memory_monitor node exists; never
+    // fall back to /proc/meminfo.
+    static const char* const c[] = {"/proc/memory_monitor", "/proc/oplus_mem/memory_monitor", nullptr};
     *_aidl_return = path_exists_first(c) ? 1 : 0;
     return ::ndk::ScopedAStatus::ok();
 }
@@ -683,13 +687,13 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::getHICpuInfo(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/cpu_info", "/proc/loadavg", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/cpu_info", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getHICpuLoading(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/cpu_loading", "/proc/loadavg", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/cpu_loading", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -743,7 +747,7 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::getHIScmCall(::aidl::vendor::oplus::hardware::performance::ProcReqHal* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/scm_call", "/proc/sched_debug", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/scm_call", nullptr};
     fill_proc_req(c, _aidl_return);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -760,25 +764,25 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::getKmallocDebug(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/kmalloc_debug", "/proc/oplus_mem/memleak_detect/kmalloc_debug", "/proc/slabinfo", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/kmalloc_debug", "/proc/oplus_mem/memleak_detect/kmalloc_debug", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getKmallocOrigin(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/kmalloc_origin", "/proc/oplus_mem/memleak_detect/kmalloc_origin", "/proc/slabinfo", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/kmalloc_origin", "/proc/oplus_mem/memleak_detect/kmalloc_origin", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getKmallocUsed(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/kmalloc_used", "/proc/oplus_mem/memleak_detect/kmalloc_used", "/proc/slabinfo", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/kmalloc_used", "/proc/oplus_mem/memleak_detect/kmalloc_used", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getMemMonitor(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_mem/memory_monitor", "/proc/memory_monitor", "/proc/meminfo", nullptr};
+    static const char* const c[] = {"/proc/oplus_mem/memory_monitor", "/proc/memory_monitor", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -807,19 +811,19 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::getVmallocDebug(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/vmalloc_debug", "/proc/vmallocinfo", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/vmalloc_debug", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getVmallocHashCal(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/vmalloc_hash_cal", "/proc/oplus_mem/memleak_detect/vmalloc_hash_cal", "/proc/vmallocinfo", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/vmalloc_hash_cal", "/proc/oplus_mem/memleak_detect/vmalloc_hash_cal", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getVmallocUsed(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/vmalloc_used", "/proc/oplus_mem/memleak_detect/vmalloc_used", "/proc/vmallocinfo", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/vmalloc_used", "/proc/oplus_mem/memleak_detect/vmalloc_used", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -861,10 +865,9 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::hybridswap_memcg_para_read(int32_t in_arg0, const std::string& in_arg1, std::string* _aidl_return) {
-    static const char* const c[] = {"/dev/memcg/memory.usage_in_bytes", nullptr};
     (void)in_arg0;
     (void)in_arg1;
-    *_aidl_return = read_first(c);
+    _aidl_return->clear();
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -879,17 +882,16 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::hybridswap_zram_para_read(int32_t in_arg0, std::string* _aidl_return) {
-    static const char* const c[] = {"/sys/block/zram0/hybridswap_enable", "/sys/block/zram0/mm_stat", nullptr};
+    static const char* const c[] = {"/sys/block/zram0/hybridswap_enable", nullptr};
     (void)in_arg0;
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::hybridswap_zram_para_write(int32_t in_arg0, const std::string& in_arg1, int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/block/zram0/hybridswap_enable", nullptr};
     (void)in_arg0;
     (void)in_arg1;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -900,25 +902,23 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::perProcessMemReadahead(int32_t in_arg0, int32_t in_arg1, int32_t in_arg2, int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/process_reclaim", nullptr};
     (void)in_arg0;
     (void)in_arg1;
     (void)in_arg2;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::perProcessMemReclaim(int32_t in_arg0, int32_t in_arg1, int32_t in_arg2, int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/process_reclaim", nullptr};
     (void)in_arg0;
     (void)in_arg1;
     (void)in_arg2;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readCallStack(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/callstack", "/proc/self/stack", nullptr};
+    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/callstack", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -954,25 +954,25 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::readDBacktrace(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_sched_info/d_backtrace", "/proc/self/stack", nullptr};
+    static const char* const c[] = {"/proc/task_info/task_sched_info/d_backtrace", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readDConvert(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_sched_info/d_convert", "/proc/sched_debug", nullptr};
+    static const char* const c[] = {"/proc/task_info/task_sched_info/d_convert", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readFgFreqsThreshold(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/fg_freqs_threshold", "/sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq", nullptr};
+    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/fg_freqs_threshold", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readIOBacktrace(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_sched_info/io_backtrace", "/proc/self/stack", nullptr};
+    static const char* const c[] = {"/proc/task_info/task_sched_info/io_backtrace", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -985,37 +985,37 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::readJankCpuIndicator(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/load_indicator", "/proc/loadavg", nullptr};
+    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/load_indicator", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readJankCpuInfo(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/cpu_info", "/proc/cpuinfo", nullptr};
+    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/cpu_info", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readJankCpuInfoSig(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/cpu_info_sig", "/proc/cpuinfo", nullptr};
+    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/cpu_info_sig", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readJankCpuLoad(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/cpu_load", "/proc/loadavg", nullptr};
+    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/cpu_load", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readJankCpuLoad32(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/cpu_load32", "/proc/loadavg", nullptr};
+    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/cpu_load32", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readJankCpuLoad32Scale(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/cpu_load32_scale", "/proc/loadavg", nullptr};
+    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/cpu_load32_scale", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -1034,19 +1034,19 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::readJankVersion(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/version", "/proc/version", nullptr};
+    static const char* const c[] = {"/proc/jank_info/cpu_jank_info/version", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readKmallocDebugCreate(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/kmalloc_debug_create", "/proc/oplus_mem/memleak_detect/kmalloc_debug_create", "/proc/slabinfo", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/kmalloc_debug_create", "/proc/oplus_mem/memleak_detect/kmalloc_debug_create", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readLimitTable(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_sched_info/limit_table", "/proc/sched_debug", nullptr};
+    static const char* const c[] = {"/proc/task_info/task_sched_info/limit_table", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -1123,20 +1123,20 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::readNandswapProc(const std::string& in_arg0, std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/nandswap/fn_enable", "/proc/swaps", nullptr};
+    static const char* const c[] = {"/proc/nandswap/fn_enable", nullptr};
     (void)in_arg0;
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readNormalizeRealTime(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_load_info/normalize_real_time", "/proc/pressure/cpu", nullptr};
+    static const char* const c[] = {"/proc/task_info/task_load_info/normalize_real_time", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readNormalizeRunningTime(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_load_info/normalize_running_time", "/proc/pressure/cpu", nullptr};
+    static const char* const c[] = {"/proc/task_info/task_load_info/normalize_running_time", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -1163,19 +1163,19 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::readRealTime(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_load_info/real_time", "/proc/uptime", nullptr};
+    static const char* const c[] = {"/proc/task_info/task_load_info/real_time", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readRunningTime(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_load_info/running_time", "/proc/uptime", nullptr};
+    static const char* const c[] = {"/proc/task_info/task_load_info/running_time", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readSchedInfoThreshold(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_sched_info/sched_info_threshold", "/proc/sched_debug", nullptr};
+    static const char* const c[] = {"/proc/task_info/task_sched_info/sched_info_threshold", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -1201,7 +1201,7 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::readTargetProcess(const std::string& in_arg0, std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_load_info/target_process", "/proc/self/comm", nullptr};
+    static const char* const c[] = {"/proc/task_info/task_load_info/target_process", nullptr};
     (void)in_arg0;
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
@@ -1214,7 +1214,7 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::readTaskSchedInfo(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/task_info/task_sched_info/version", "/proc/sched_debug", nullptr};
+    static const char* const c[] = {"/proc/task_info/task_sched_info/version", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -1234,7 +1234,7 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::readVaFeature(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/va_feature", "/proc/oplus_mem/memleak_detect/va_feature", "/proc/self/maps", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/va_feature", "/proc/oplus_mem/memleak_detect/va_feature", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -1265,36 +1265,32 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::setDamonReclaimColdTime(int32_t in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/module/damon_reclaim/parameters/min_age", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::setDamonReclaimMonitoring(int32_t in_arg0, int32_t in_arg1, int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/module/damon_reclaim/parameters/sample_interval", nullptr};
     (void)in_arg0;
     (void)in_arg1;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::setDamonReclaimQuota(int32_t in_arg0, int32_t in_arg1, int32_t in_arg2, int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/module/damon_reclaim/parameters/quota_ms", nullptr};
     (void)in_arg0;
     (void)in_arg1;
     (void)in_arg2;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::setDamonReclaimWmarks(int32_t in_arg0, int32_t in_arg1, int32_t in_arg2, int32_t in_arg3, int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/module/damon_reclaim/parameters/wmarks_low", nullptr};
     (void)in_arg0;
     (void)in_arg1;
     (void)in_arg2;
     (void)in_arg3;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -1318,9 +1314,8 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::setProcessReclaim(const std::string& in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/process_reclaim", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -1343,16 +1338,14 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::setTpdID(const std::string& in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/module/tpd/parameters/tpd_id", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::setTpdSerialParams(const std::string& in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/module/tpd/parameters/tpd_cmds", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -1404,30 +1397,26 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::writeKmallocDebugCreate(int32_t in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/kmalloc_debug_create", "/proc/oplus_mem/memleak_detect/kmalloc_debug_create", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::writeKmallocDebugCreateWithType(const std::string& in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/kmalloc_debug_create", "/proc/oplus_mem/memleak_detect/kmalloc_debug_create", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::writeMemMonitor(const std::string& in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/memory_monitor", "/proc/oplus_mem/memory_monitor", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::writeMemleakDetectThread(int32_t in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/memleak_detect_thread", "/proc/oplus_mem/memleak_detect/memleak_detect_thread", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -1438,19 +1427,17 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::writeNandswapProc(const std::string& in_arg0, const std::string& in_arg1, int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/nandswap/fn_enable", nullptr};
     (void)in_arg0;
     (void)in_arg1;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::writeOplusReserve3(int32_t in_arg0, int32_t in_arg1, const std::string& in_arg2, int32_t* _aidl_return) {
-    static const char* const c[] = {"/dev/block/by-name/oplusreserve3", nullptr};
     (void)in_arg0;
     (void)in_arg1;
     (void)in_arg2;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -1488,18 +1475,16 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::writeUxState(const std::string& in_arg0, const std::string& in_arg1, const std::string& in_arg2, int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_scheduler/sched_assist/ux_task", nullptr};
     (void)in_arg0;
     (void)in_arg1;
     (void)in_arg2;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::writeVaFeature(int32_t in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/va_feature", "/proc/oplus_mem/memleak_detect/va_feature", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
@@ -1509,75 +1494,64 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::enableAudioPerf(const std::string& in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_scheduler/sched_assist/audio/enable", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::writeTmemoryMemory(const std::string& in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/tmemory/", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::writeTmemorySwitch(int32_t in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/tmemory/", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::writeTmemoryFlushBusy(int32_t in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/tmemory/", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::writeTmemoryFlushIdle(int32_t in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/tmemory/", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::writeTmemoryCapacity(int32_t in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/tmemory/", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::writeTmemoryHighWaterRatio(int32_t in_arg0, int32_t* _aidl_return) {
-    static const char* const c[] = {"/sys/tmemory/", nullptr};
     (void)in_arg0;
-    *_aidl_return = read_int_first(c);
+    *_aidl_return = 0;
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readTmemorySysdirtypages(std::string* _aidl_return) {
-    static const char* const c[] = {"/sys/tmemory/", nullptr};
-    *_aidl_return = read_first(c);
+    _aidl_return->clear();
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readTmemoryDirtypages(std::string* _aidl_return) {
-    static const char* const c[] = {"/sys/tmemory/", nullptr};
-    *_aidl_return = read_first(c);
+    _aidl_return->clear();
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readTmemoryErrorStat(std::string* _aidl_return) {
-    static const char* const c[] = {"/sys/tmemory/", nullptr};
-    *_aidl_return = read_first(c);
+    _aidl_return->clear();
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::readTmemoryIoLatency(std::string* _aidl_return) {
-    static const char* const c[] = {"/sys/tmemory/", nullptr};
-    *_aidl_return = read_first(c);
+    _aidl_return->clear();
     return ::ndk::ScopedAStatus::ok();
 }
 

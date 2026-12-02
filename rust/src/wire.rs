@@ -136,8 +136,9 @@ extern "C" {
     fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
 }
 
-/// Centralized verbose-logging gate. The vendor property is an alias and
-/// takes precedence; "1"/"true" enables, an unset/"0"/"false" value disables.
+/// Centralized verbose-logging gate. Strictly reads a vendor-scoped property
+/// (never persist.sys.*) to avoid Treble system_prop SELinux denials under
+/// Enforcing mode; "1"/"true" enables, an unset/"0"/"false" value disables.
 pub fn debug_enabled() -> bool {
     const PROP_VALUE_MAX: usize = 92;
 
@@ -152,10 +153,7 @@ pub fn debug_enabled() -> bool {
         String::from_utf8(buf).ok()
     }
 
-    if let Some(value) = read("persist.vendor.rianixia.debug") {
-        return value == "1" || value == "true";
-    }
-    read("persist.sys.rianixia.debug")
+    read("persist.vendor.rianixia.debug")
         .map(|value| value == "1" || value == "true")
         .unwrap_or(false)
 }

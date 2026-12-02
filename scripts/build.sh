@@ -127,9 +127,22 @@ for s in "vendor.oplus.hardware.performance.IPerformance/default" \
     [[ "$n" -ge 1 ]] || { echo -e "${RED}MISSING identity string: $s${NC}"; exit 1; }
     printf '  OK   %-58s found (%s)\n' "$s" "$n"
 done
-"$NDK/bin/llvm-nm" -D --undefined-only "$OUT" | grep -q "AIBinder_markVintfStability" \
+UNDEF_SYMS="$("$NDK/bin/llvm-nm" -D --undefined-only "$OUT")"
+grep -q "AIBinder_markVintfStability" <<< "$UNDEF_SYMS" \
     || { echo -e "${RED}MISSING AIBinder_markVintfStability import!${NC}"; exit 1; }
 echo "  OK   AIBinder_markVintfStability imported"
+
+# --- 5b. verify zero Treble-violating or cross-wired fallback strings ---------
+BIN_STRINGS="$("$NDK/bin/llvm-strings" "$OUT")"
+for bad in "persist.sys." "/proc/self/stack" "/proc/self/maps" "/proc/self/comm" \
+           "/proc/sched_debug" "/proc/slabinfo" "/proc/vmallocinfo" \
+           "/proc/loadavg" "/proc/meminfo" "/sys/tmemory/"; do
+    if grep -q -F "$bad" <<< "$BIN_STRINGS"; then
+        echo -e "${RED}FORBIDDEN string found in vendor HAL binary: $bad${NC}"
+        exit 1
+    fi
+done
+echo "  OK   no persist.sys.* or cross-wired /proc fallback strings"
 
 # --- 6. build the V5 end-to-end IPC probe ------------------------------------
 if [[ -f "$CRATE/tools/ipc_probe.cpp" ]]; then

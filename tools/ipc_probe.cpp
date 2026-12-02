@@ -197,6 +197,32 @@ int main(int argc, char** argv) {
                    v.empty() ? "<blocked>" : v.c_str());
         }
     }
+    {
+        // Rule 6 regression: absent OPlus subsystems must return clean sentinels,
+        // never cross-wired /proc/meminfo, /proc/self/*, /proc/sched_debug,
+        // /proc/slabinfo, /proc/vmallocinfo, /proc/loadavg, or /proc/version.
+        int32_t memMon = -1;
+        std::string sMemMon, sCallStack, sTarget, sVa, sJankVer, sJankLoad, sKmalloc, sVmalloc, sHswap;
+        ProcReqHal rScm {};
+        if (check_st("existMemMonitor", svc->existMemMonitor(&memMon)) &&
+            check_st("getMemMonitor", svc->getMemMonitor(&sMemMon)) &&
+            check_st("readCallStack", svc->readCallStack(&sCallStack)) &&
+            check_st("readTargetProcess", svc->readTargetProcess("", &sTarget)) &&
+            check_st("readVaFeature", svc->readVaFeature(&sVa)) &&
+            check_st("readJankVersion", svc->readJankVersion(&sJankVer)) &&
+            check_st("readJankCpuLoad", svc->readJankCpuLoad(&sJankLoad)) &&
+            check_st("getHIScmCall", svc->getHIScmCall(&rScm)) &&
+            check_st("getKmallocDebug", svc->getKmallocDebug(&sKmalloc)) &&
+            check_st("getVmallocDebug", svc->getVmallocDebug(&sVmalloc)) &&
+            check_st("hybridswap_memcg_para_read", svc->hybridswap_memcg_para_read(0, "apps", &sHswap))) {
+            expect("existMemMonitor==0 (no /proc/meminfo)", memMon == 0, std::to_string(memMon).c_str());
+            expect("no cross-wired /proc fallbacks",
+                   sMemMon.empty() && sCallStack.empty() && sTarget.empty() && sVa.empty() &&
+                   sJankVer.empty() && sJankLoad.empty() && rScm.proc.empty() &&
+                   sKmalloc.empty() && sVmalloc.empty() && sHswap.empty(),
+                   "all empty");
+        }
+    }
 
     // 3. Parcelable wire round-trips (OsvelteVersionRet, ProcReqHal, ProcMemStatRet)
     {

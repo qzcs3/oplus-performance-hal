@@ -376,6 +376,12 @@ fn write_constant(plan: &'static Plan, out: *mut AParcel) -> Result<(), BinderSt
         "writeDBacktrace" => Ok(()),
         // These return long in the AIDL; the stock service answers 0.
         "getAcmDirFlag" | "getAcmPkgFlag" => write_i64(out, 0),
+        // These return String in the AIDL; absent OPlus subsystems return "".
+        "hybridswap_memcg_para_read"
+        | "readTmemorySysdirtypages"
+        | "readTmemoryDirtypages"
+        | "readTmemoryErrorStat"
+        | "readTmemoryIoLatency" => write_string(out, ""),
         // No OPlus "oswap" concept on this kernel; the stock service reports -1.
         "getOswapVersion" => write_i32(out, -1),
         _ => write_i32(out, 0),
