@@ -161,7 +161,8 @@ int main(int argc, char** argv) {
         std::string v;
         auto st = svc->readSgeInfo(&v);
         if (check_st("readSgeInfo", st)) {
-            expect("readSgeInfo Adreno642L", !v.empty(), v.c_str());
+            expect("readSgeInfo clean sentinel (no gpu_busy_percentage)", v.empty(),
+                   v.empty() ? "<empty>" : v.c_str());
         }
     }
 
@@ -238,8 +239,8 @@ int main(int argc, char** argv) {
         ProcReqHal r {};
         auto st = svc->getHIAllocWait(&r);
         if (check_st("getHIAllocWait", st)) {
-            expect("getHIAllocWait PSI", !r.proc.empty(),
-                   (std::to_string(r.proc.size()) + " bytes").c_str());
+            expect("getHIAllocWait clean sentinel (no PSI)", r.proc.empty(),
+                   r.proc.empty() ? "<empty>" : r.proc.c_str());
         }
     }
     {
@@ -253,7 +254,26 @@ int main(int argc, char** argv) {
                           r.arrMs.empty() ? -1 : r.arrMs[0].vss,
                           r.arrMs.empty() ? -1 : r.arrMs[0].nrFds);
             expect("readMemoryByPids(self)",
-                   r.status == 0 && r.arrMs.size() == 1 && r.arrMs[0].vss > 0, buf);
+                   r.status == 0 && r.arrMs.size() == 1 && r.arrMs[0].vss > 0 && r.arrMs[0].nrFds > 0, buf);
+        }
+    }
+    {
+        ProcMemStatRet rMeta {}, rFds {};
+        auto st1 = svc->readMemoryByPids({static_cast<int32_t>(getpid())}, 0x03, &rMeta);
+        auto st2 = svc->readMemoryByPids({static_cast<int32_t>(getpid())}, 0x803, &rFds);
+        if (check_st("readMemoryByPids(flag=0x03)", st1) &&
+            check_st("readMemoryByPids(flag=0x803)", st2)) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "meta(fds=%d,pss=%d,vss=%d) withFds(fds=%d)",
+                          rMeta.arrMs.empty() ? -1 : rMeta.arrMs[0].nrFds,
+                          rMeta.arrMs.empty() ? -1 : rMeta.arrMs[0].pss,
+                          rMeta.arrMs.empty() ? -1 : rMeta.arrMs[0].vss,
+                          rFds.arrMs.empty() ? -1 : rFds.arrMs[0].nrFds);
+            expect("readMemoryByPids flag bit11 skips /fd",
+                   rMeta.status == 0 && rMeta.arrMs.size() == 1 &&
+                   rMeta.arrMs[0].nrFds == 0 && rMeta.arrMs[0].pss == 0 && rMeta.arrMs[0].vss > 0 &&
+                   rFds.status == 0 && rFds.arrMs.size() == 1 && rFds.arrMs[0].nrFds > 0,
+                   buf);
         }
     }
     {

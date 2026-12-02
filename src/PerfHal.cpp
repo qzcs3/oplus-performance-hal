@@ -439,15 +439,33 @@ ProcMemStat build_stat_from_smaps(int32_t pid, const std::string& comm, char16_t
     return st;
 }
 
-bool read_proc_mem_stat(int32_t pid, const std::string* preloaded_status, ProcMemStat* out) {
+// Donor Performance::readMemoryByPids flag bitmask (verified at 0x25564..0x25684):
+//   bit 0  (0x0001): uid          bit 6  (0x0040): vss
+//   bit 1  (0x0002): pid          bit 7  (0x0080): anon
+//   bit 2  (0x0004): ppid         bit 8  (0x0100): file
+//   bit 3  (0x0008): oomScoreAdj  bit 9  (0x0200): shmem
+//   bit 4  (0x0010): is32bit      bit 10 (0x0400): swap
+//   bit 5  (0x0020): comm         bit 11 (0x0800): nrFds
+//   bits 12..17: pss/swapRss/heaps/dmabuf/gpu
+constexpr int32_t kMemFlagNrFds = 1 << 11;
+constexpr int32_t kMemFlagMetaOnlyMask =
+    (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | kMemFlagNrFds;
+
+bool read_proc_mem_stat(int32_t pid, const std::string* preloaded_status, int32_t flag,
+                        ProcMemStat* out) {
     if (pid <= 0) return false;
+    const bool want_fds = (flag == 0) || ((flag & kMemFlagNrFds) != 0);
+    const bool want_smaps = (flag == 0) || ((flag & ~kMemFlagMetaOnlyMask) != 0);
     std::string pdir = "/proc/" + std::to_string(pid);
     std::string status_owned;
     const std::string& status = preloaded_status
         ? *preloaded_status
         : (status_owned = read_file((pdir + "/status").c_str()));
-    std::string dump = read_file((pdir + "/smaps_rollup").c_str());
-    if (dump.empty()) dump = read_file((pdir + "/smaps").c_str());
+    std::string dump;
+    if (want_smaps) {
+        dump = read_file((pdir + "/smaps_rollup").c_str());
+        if (dump.empty()) dump = read_file((pdir + "/smaps").c_str());
+    }
     std::string comm = trim_trailing_newlines(read_file((pdir + "/comm").c_str()));
     // Donor (0x255f0) stores signed int16_t oom_score_adj (-1000..+1000) in
     // AIDL char (char16_t) via raw 16-bit bit-cast.
@@ -459,7 +477,20 @@ bool read_proc_mem_stat(int32_t pid, const std::string* preloaded_status, ProcMe
     parse_status_int(status, "Uid:", &uid);
     parse_status_int(status, "PPid:", &ppid);
     parse_status_int(status, "VmSize:", &vss);
-    int32_t nr_fds = count_proc_fds(pdir);
+    int32_t nr_fds = want_fds ? count_proc_fds(pdir) : 0;
+    if (!want_smaps) {
+        if (status.empty() && comm.empty()) return false;
+        ProcMemStat st {};
+        st.comm = std::move(comm);
+        st.oomScoreAdj = oom_adj;
+        st.nrFds = nr_fds;
+        st.uid = uid;
+        st.pid = pid;
+        st.ppid = ppid;
+        st.vss = std::max<int32_t>(0, vss);
+        *out = std::move(st);
+        return true;
+    }
     if (dump.empty()) {
         std::string statm = read_file((pdir + "/statm").c_str());
         if (statm.empty()) return false;
@@ -681,7 +712,7 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::getHIAllocWait(::aidl::vendor::oplus::hardware::performance::ProcReqHal* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/alloc_wait", "/proc/pressure/memory", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/alloc_wait", nullptr};
     fill_proc_req(c, _aidl_return);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -699,49 +730,49 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::getHIDState(::aidl::vendor::oplus::hardware::performance::ProcReqHal* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/dstate", "/proc/pressure/cpu", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/dstate", nullptr};
     fill_proc_req(c, _aidl_return);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getHIEmcdrvIowait(::aidl::vendor::oplus::hardware::performance::ProcReqHal* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/emcdrv_iowait", "/proc/pressure/io", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/emcdrv_iowait", nullptr};
     fill_proc_req(c, _aidl_return);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getHIFsyncWait(::aidl::vendor::oplus::hardware::performance::ProcReqHal* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/fsync_wait", "/proc/pressure/io", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/fsync_wait", nullptr};
     fill_proc_req(c, _aidl_return);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getHIIonWait(::aidl::vendor::oplus::hardware::performance::ProcReqHal* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/ion_wait", "/proc/pressure/memory", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/ion_wait", nullptr};
     fill_proc_req(c, _aidl_return);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getHIIowait(::aidl::vendor::oplus::hardware::performance::ProcReqHal* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/iowait", "/proc/pressure/io", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/iowait", nullptr};
     fill_proc_req(c, _aidl_return);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getHIIowaitHung(::aidl::vendor::oplus::hardware::performance::ProcReqHal* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/iowait_hung", "/proc/pressure/io", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/iowait_hung", nullptr};
     fill_proc_req(c, _aidl_return);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getHIKswapdLoading(::aidl::vendor::oplus::hardware::performance::ProcReqHal* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/kswapd_loading", "/proc/vmstat", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/kswapd_loading", nullptr};
     fill_proc_req(c, _aidl_return);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getHISchedLatency(::aidl::vendor::oplus::hardware::performance::ProcReqHal* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/sched_latency", "/proc/schedstat", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/sched_latency", nullptr};
     fill_proc_req(c, _aidl_return);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -829,37 +860,37 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::getallocwait(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/alloc_wait", "/proc/pressure/memory", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/alloc_wait", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getdstate(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/dstate", "/proc/pressure/cpu", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/dstate", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getfsyncwait(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/fsync_wait", "/proc/pressure/io", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/fsync_wait", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getionwait(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/ion_wait", "/proc/pressure/memory", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/ion_wait", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getiowait(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/iowait", "/proc/pressure/io", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/iowait", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
 
 ::ndk::ScopedAStatus PerfHal::getschedlatency(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/oplus_healthinfo/sched_latency", "/proc/schedstat", nullptr};
+    static const char* const c[] = {"/proc/oplus_healthinfo/sched_latency", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }
@@ -1058,10 +1089,10 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::readMemoryByPids(const std::vector<int32_t>& in_arg0, int32_t in_arg1, ::aidl::vendor::oplus::hardware::performance::ProcMemStatRet* _aidl_return) {
-    // Verified against donor Performance::readMemoryByPids (0x25268..0x254b8):
+    // Verified against donor Performance::readMemoryByPids (0x25268..0x25684):
     //   - status == 0 on success (status == 1 on failure)
     //   - empty pids list enumerates all /proc/<pid> entries (capped at 400)
-    (void)in_arg1;
+    //   - in_arg1 bitmask: bit 11 (0x800) requests nrFds; flag==0 collects all
     _aidl_return->status = 0;
     _aidl_return->arrMs.clear();
     if (in_arg0.empty()) {
@@ -1075,7 +1106,7 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
             if (!is_numeric_name(e->d_name)) continue;
             int32_t pid = parse_leading_int(e->d_name);
             ProcMemStat st {};
-            if (read_proc_mem_stat(pid, nullptr, &st)) {
+            if (read_proc_mem_stat(pid, nullptr, in_arg1, &st)) {
                 _aidl_return->arrMs.push_back(std::move(st));
             }
         }
@@ -1084,7 +1115,7 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
     }
     for (int32_t pid : in_arg0) {
         ProcMemStat st {};
-        if (read_proc_mem_stat(pid, nullptr, &st)) {
+        if (read_proc_mem_stat(pid, nullptr, in_arg1, &st)) {
             _aidl_return->arrMs.push_back(std::move(st));
         }
     }
@@ -1095,7 +1126,7 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
     // Verified against donor Performance::readMemoryByUids (0x25684..0x25860):
     //   - status == 0 on success (status == 1 on failure)
     //   - returns per-process ProcMemStat records for all processes matching in_arg0 UIDs
-    (void)in_arg1;
+    //   - in_arg1 bitmask: bit 11 (0x800) requests nrFds; flag==0 collects all
     _aidl_return->status = 0;
     _aidl_return->arrMs.clear();
     if (in_arg0.empty()) return ::ndk::ScopedAStatus::ok();
@@ -1114,7 +1145,7 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
         if (!parse_status_int(status, "Uid:", &uid)) continue;
         if (std::find(in_arg0.begin(), in_arg0.end(), uid) == in_arg0.end()) continue;
         ProcMemStat st {};
-        if (read_proc_mem_stat(pid, &status, &st)) {
+        if (read_proc_mem_stat(pid, &status, in_arg1, &st)) {
             _aidl_return->arrMs.push_back(std::move(st));
         }
     }
@@ -1187,7 +1218,7 @@ void fill_proc_req(const char* const* cands, ProcReqHal* out) {
 }
 
 ::ndk::ScopedAStatus PerfHal::readSgeInfo(std::string* _aidl_return) {
-    static const char* const c[] = {"/proc/sgeinfo", "/proc/task_info/task_cpustats/sgeinfo", "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", nullptr};
+    static const char* const c[] = {"/proc/sgeinfo", "/proc/task_info/task_cpustats/sgeinfo", nullptr};
     *_aidl_return = read_first(c);
     return ::ndk::ScopedAStatus::ok();
 }

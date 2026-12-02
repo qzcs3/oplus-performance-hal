@@ -395,14 +395,14 @@ fn run_special(
 ) -> Result<(), BinderStatus> {
     match plan.method {
         "readMemoryByPids" | "readMemoryByUids" => {
-            let (ids, _flag) = match args {
+            let (ids, flag) = match args {
                 Args::IntArrayInt(v, u) => (v.as_slice(), *u),
                 _ => (&[][..], 0),
             };
             let ret: ProcMemStatRet = if plan.method == "readMemoryByPids" {
-                core::read_memory_by_pids(ids)
+                core::read_memory_by_pids(ids, flag)
             } else {
-                core::read_memory_by_uids(ids)
+                core::read_memory_by_uids(ids, flag)
             };
             write_ok_status(out)?;
             return write_proc_mem_stat_ret(out, &ret);

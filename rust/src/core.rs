@@ -106,10 +106,18 @@ fn read_process_status_fields(status: &str) -> (i32, i32, i32) {
     )
 }
 
-fn read_proc_mem_stat(pid: i32, preloaded_status: Option<&str>) -> Option<ProcMemStat> {
+/// Donor `Performance::readMemoryByPids` flag bitmask (verified at 0x25564..0x25684):
+/// bit 11 (`0x800`) requests `nrFds`; bits 0..6 + 11 are metadata-only (no smaps needed).
+pub const MEM_FLAG_NR_FDS: i32 = 1 << 11;
+const MEM_FLAG_META_ONLY_MASK: i32 =
+    (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | MEM_FLAG_NR_FDS;
+
+fn read_proc_mem_stat(pid: i32, preloaded_status: Option<&str>, flag: i32) -> Option<ProcMemStat> {
     if pid <= 0 {
         return None;
     }
+    let want_fds = flag == 0 || (flag & MEM_FLAG_NR_FDS) != 0;
+    let want_smaps = flag == 0 || (flag & !MEM_FLAG_META_ONLY_MASK) != 0;
     let owned_status;
     let status = match preloaded_status {
         Some(s) => s,
@@ -118,16 +126,40 @@ fn read_proc_mem_stat(pid: i32, preloaded_status: Option<&str>) -> Option<ProcMe
             &owned_status
         }
     };
-    let rollup = io_shim::read(&format!("/proc/{}/smaps_rollup", pid));
-    let dump = if rollup.is_empty() {
-        io_shim::read(&format!("/proc/{}/smaps", pid))
+    let dump = if want_smaps {
+        let rollup = io_shim::read(&format!("/proc/{}/smaps_rollup", pid));
+        if rollup.is_empty() {
+            io_shim::read(&format!("/proc/{}/smaps", pid))
+        } else {
+            rollup
+        }
     } else {
-        rollup
+        String::new()
     };
     let comm = read_process_comm(pid);
     let oom_score_adj = read_process_oom_score_adj(pid);
     let (uid, ppid, vss) = read_process_status_fields(status);
-    let nr_fds = io_shim::count_dir_entries(&format!("/proc/{}/fd", pid));
+    let nr_fds = if want_fds {
+        io_shim::count_dir_entries(&format!("/proc/{}/fd", pid))
+    } else {
+        0
+    };
+
+    if !want_smaps {
+        if status.is_empty() && comm.is_empty() {
+            return None;
+        }
+        return Some(ProcMemStat {
+            pid,
+            comm,
+            oom_score_adj,
+            nr_fds,
+            uid,
+            ppid,
+            vss,
+            ..Default::default()
+        });
+    }
 
     if dump.is_empty() {
         return stat_from_statm(pid, comm, oom_score_adj, uid, ppid, nr_fds);
@@ -146,11 +178,13 @@ fn read_proc_mem_stat(pid: i32, preloaded_status: Option<&str>) -> Option<ProcMe
 
 /// `readMemoryByPids` — per-process memory.
 ///
-/// Verified against ColorOS 17 donor `Performance::readMemoryByPids`:
+/// Verified against ColorOS 17 donor `Performance::readMemoryByPids` (0x25268..0x25684):
 ///   * `status == 0` on success (`1` on error)
 ///   * empty `pids` enumerates `/proc/<pid>` up to `MAX_PROC_ENUM` (400)
 ///   * `pid <= 0` is skipped safely
-pub fn read_memory_by_pids(pids: &[i32]) -> ProcMemStatRet {
+///   * `flag == 0` collects all fields; non-zero `flag` skips `/proc/<pid>/fd`
+///     unless bit 11 (`0x800`) is set and skips `smaps_rollup` for metadata-only flags
+pub fn read_memory_by_pids(pids: &[i32], flag: i32) -> ProcMemStatRet {
     let mut stats: Vec<ProcMemStat> = Vec::new();
     if pids.is_empty() {
         for name in io_shim::numeric_dirs("/proc") {
@@ -158,7 +192,7 @@ pub fn read_memory_by_pids(pids: &[i32]) -> ProcMemStatRet {
                 break;
             }
             if let Ok(pid) = name.parse::<i32>() {
-                if let Some(st) = read_proc_mem_stat(pid, None) {
+                if let Some(st) = read_proc_mem_stat(pid, None, flag) {
                     stats.push(st);
                 }
             }
@@ -166,7 +200,7 @@ pub fn read_memory_by_pids(pids: &[i32]) -> ProcMemStatRet {
         return stat_ret(0, stats);
     }
     for pid in pids.iter().copied() {
-        if let Some(st) = read_proc_mem_stat(pid, None) {
+        if let Some(st) = read_proc_mem_stat(pid, None, flag) {
             stats.push(st);
         }
     }
@@ -213,7 +247,7 @@ fn stat_from_statm(
 /// in `uids`, matching ColorOS 17 donor `Performance::readMemoryByUids`:
 ///   * `status == 0` on success (`1` on error)
 ///   * one `ProcMemStat` record per matching process (capped at `MAX_PROC_ENUM`)
-pub fn read_memory_by_uids(uids: &[i32]) -> ProcMemStatRet {
+pub fn read_memory_by_uids(uids: &[i32], flag: i32) -> ProcMemStatRet {
     if uids.is_empty() {
         return stat_ret(0, Vec::new());
     }
@@ -232,7 +266,7 @@ pub fn read_memory_by_uids(uids: &[i32]) -> ProcMemStatRet {
         if !uids.contains(&uid) {
             continue;
         }
-        if let Some(st) = read_proc_mem_stat(pid, Some(&status)) {
+        if let Some(st) = read_proc_mem_stat(pid, Some(&status), flag) {
             stats.push(st);
         }
     }
@@ -509,7 +543,7 @@ ShmemPmdMapped:        4 kB
         std::fs::write(format!("{}/proc/4242/fd/0", root), "").unwrap();
         std::fs::write(format!("{}/proc/4242/fd/1", root), "").unwrap();
 
-        let ret = read_memory_by_pids(&[4242]);
+        let ret = read_memory_by_pids(&[4242], 0);
         assert_eq!(ret.status, 0, "donor status 0 means success");
         assert_eq!(ret.arr_ms.len(), 1);
         assert_eq!(ret.arr_ms[0].pid, 4242);
@@ -523,14 +557,29 @@ ShmemPmdMapped:        4 kB
         assert_eq!(ret.arr_ms[0].file, 14);
         assert_eq!(ret.arr_ms[0].shmem, 6);
 
+        // Metadata-only flag (without bit 11 nrFds or smaps bits) skips /fd and smaps
+        let meta = read_memory_by_pids(&[4242], 0x03);
+        assert_eq!(meta.status, 0);
+        assert_eq!(meta.arr_ms.len(), 1);
+        assert_eq!(meta.arr_ms[0].nr_fds, 0);
+        assert_eq!(meta.arr_ms[0].pss, 0);
+        assert_eq!(meta.arr_ms[0].vss, 123456);
+
+        // Explicit bit 11 (MEM_FLAG_NR_FDS) collects nr_fds without smaps
+        let with_fds = read_memory_by_pids(&[4242], 0x03 | MEM_FLAG_NR_FDS);
+        assert_eq!(with_fds.status, 0);
+        assert_eq!(with_fds.arr_ms.len(), 1);
+        assert_eq!(with_fds.arr_ms[0].nr_fds, 2);
+        assert_eq!(with_fds.arr_ms[0].pss, 0);
+
         // Empty pids list enumerates all /proc/<pid> entries (donor 0x252b8)
-        let all = read_memory_by_pids(&[]);
+        let all = read_memory_by_pids(&[], 0);
         assert_eq!(all.status, 0);
         assert_eq!(all.arr_ms.len(), 1);
         assert_eq!(all.arr_ms[0].pid, 4242);
 
         // Non-positive pids are skipped safely
-        let bad = read_memory_by_pids(&[-1, 0]);
+        let bad = read_memory_by_pids(&[-1, 0], 0);
         assert_eq!(bad.status, 0);
         assert!(bad.arr_ms.is_empty());
 
@@ -545,7 +594,7 @@ ShmemPmdMapped:        4 kB
         let _ = std::fs::remove_dir_all(root);
         std::fs::create_dir_all(format!("{}/proc", root)).unwrap();
         io_shim::set_test_root(root);
-        let ret = read_memory_by_pids(&[1]);
+        let ret = read_memory_by_pids(&[1], 0);
         assert_eq!(ret.status, 0);
         assert!(ret.arr_ms.is_empty());
         io_shim::clear_test_root();
@@ -561,7 +610,7 @@ ShmemPmdMapped:        4 kB
         io_shim::set_test_root(root);
         // size resident shared text lib data dt — 1000 pages vss, 10 shared
         std::fs::write(format!("{}/proc/777/statm", root), "1000 100 10 5 0 20 0\n").unwrap();
-        let ret = read_memory_by_pids(&[777]);
+        let ret = read_memory_by_pids(&[777], 0);
         assert_eq!(ret.status, 0);
         assert_eq!(ret.arr_ms.len(), 1);
         let page_kib = io_shim::page_kib();
@@ -617,7 +666,7 @@ ShmemPmdMapped:        4 kB
         // a non-numeric /proc entry must be ignored
         std::fs::create_dir_all(format!("{}/proc/sys", root)).unwrap();
 
-        let ret = read_memory_by_uids(&[10123, 10999, 55555]);
+        let ret = read_memory_by_uids(&[10123, 10999, 55555], 0);
         assert_eq!(ret.status, 0);
         assert_eq!(ret.arr_ms.len(), 3, "one record per matching process");
         assert_eq!(ret.arr_ms[0].pid, 100);
@@ -637,7 +686,7 @@ ShmemPmdMapped:        4 kB
 
     #[test]
     fn read_memory_by_uids_of_nothing_returns_nothing() {
-        let ret = read_memory_by_uids(&[]);
+        let ret = read_memory_by_uids(&[], 0);
         assert_eq!(ret.status, 0);
         assert!(ret.arr_ms.is_empty());
     }

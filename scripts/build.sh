@@ -136,13 +136,14 @@ echo "  OK   AIBinder_markVintfStability imported"
 BIN_STRINGS="$("$NDK/bin/llvm-strings" "$OUT")"
 for bad in "persist.sys." "/proc/self/stack" "/proc/self/maps" "/proc/self/comm" \
            "/proc/sched_debug" "/proc/slabinfo" "/proc/vmallocinfo" \
-           "/proc/loadavg" "/proc/meminfo" "/sys/tmemory/"; do
+           "/proc/loadavg" "/proc/meminfo" "/sys/tmemory/" \
+           "/proc/pressure/" "/proc/vmstat" "/proc/schedstat" "gpu_busy_percentage"; do
     if grep -q -F "$bad" <<< "$BIN_STRINGS"; then
         echo -e "${RED}FORBIDDEN string found in vendor HAL binary: $bad${NC}"
         exit 1
     fi
 done
-echo "  OK   no persist.sys.* or cross-wired /proc fallback strings"
+echo "  OK   no persist.sys.* or cross-wired /proc/sysfs fallback strings"
 
 # --- 6. build the V5 end-to-end IPC probe ------------------------------------
 if [[ -f "$CRATE/tools/ipc_probe.cpp" ]]; then
